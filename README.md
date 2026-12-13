@@ -103,14 +103,16 @@
 | `python run.py --rebuild` | 强制重新提取游戏物品数据（一般不需要，游戏文件变化时会自动重新提取） |
 | `python run.py --port 3020` | 换端口（会同步改写 GSI 配置，之后要重启 Dota 2） |
 | `python -m unittest discover -s tests -t .` | 运行测试 |
-| `python build_exe.py 1.0.0` | 打包免安装版，见下面「打包免安装版」 |
+| `python build_exe.py` | 打包免安装版，见下面「打包免安装版」 |
 
 ## 打包免安装版
 
-`python build_exe.py 1.0.0` 会生成：
+版本号写在 `midway/__init__.py` 的 `__version__` 里，发新版本前先改它。`python build_exe.py` 会按这个版本号生成：
 
 - `dist/MidwayHelper/`：程序文件夹，双击里面的 `MidwayHelper.exe`；
-- `dist/MidwayHelper-v1.0.0-windows-x64.zip`：发布用的压缩包，上传到 GitHub Release 的附件里。
+- `dist/MidwayHelper-v1.0.1-windows-x64.zip`：发布用的压缩包，上传到 GitHub Release 的附件里。
+
+命令里也可以写版本号（`python build_exe.py 1.0.1`），但必须和 `__version__` 一致，免得压缩包名和程序里显示的对不上。
 
 打包工具 PyInstaller 装在 `build/venv` 里（第一次要联网下载，国内慢的话先运行 `set PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`），不影响本机的 Python，助手运行时仍然只用标准库。`build/` 和 `dist/` 不会上传到 GitHub，可以随时删掉。
 
@@ -160,10 +162,17 @@
 - **游戏装在另一个目录**：电脑上有两份 Dota 2，或者装了两个 Steam 时，助手找到的可能不是你正在玩的那一份。助手发现以后会把 GSI 配置也写进正在运行的那一份，重启一次游戏就行。
 - **加速器或安全软件拦截**：游戏带着启动参数、配置也在，但还是收不到数据时，把助手加进安全软件的白名单，或者在加速器里排除 `127.0.0.1`，然后重启 Dota 2。
 
-排查用的记录在 `logs/` 里，记录里不含 GSI 令牌：
+## 运行日志和反馈问题
 
-- `gsi_events.log`：每次游戏推送的数据「形态」变化（地图、模式、英雄、有没有物品）记一行；
-- `last_gsi.json`：最近一份原始数据；`last_gsi_ingame.json`：最近一份带英雄或物品的原始数据。
+日志都在 `logs/` 文件夹里：源码运行时在项目目录下，免安装版在 `MidwayHelper.exe` 旁边。启动时命令行窗口第一行下面也会显示日志的完整路径。
+
+| 文件 | 内容 | 能不能发给别人 |
+| --- | --- | --- |
+| `helper.log` | 运行日志：命令行窗口里显示过的内容，包括启动信息、连接诊断和报错，每行带时间。超过 1 MB 时，旧的改名成 `helper.log.old` | 可以。没有令牌，Steam 账号只显示后 4 位，用户目录写成 `%USERPROFILE%` |
+| `gsi_events.log` | 游戏推送的数据「形态」每变一次（地图、模式、英雄、有没有物品）记一行 | 可以 |
+| `last_gsi.json`、`last_gsi_ingame.json` | 最近一份游戏推送的原始数据，后一个是最近一份带英雄或物品的 | 有 SteamID 和游戏昵称，只发给信得过的人，不要公开贴出来 |
+
+出了问题想反馈时，把 `helper.log` 和 `gsi_events.log` 发给作者，说一下是第几版（日志开头和详情页最下面都写着）、做了什么操作。`data/` 里有 GSI 令牌和成就记录，不要发。
 
 ## 卸载
 
@@ -196,8 +205,9 @@ midway/
   watchlist.py      关注列表（按英雄保存）
   overlay.py        窗口置顶/不抢焦点/鼠标穿透、显示器工作区、Dota 2 前台和显示模式检测
   diagnose.py       收不到游戏数据时查原因（游戏进程的启动参数、安装目录、启动时间）
+  runlog.py         运行日志 logs/helper.log
 web/                详情页（HTML/CSS/JS）
 tests/              单元测试与端到端测试
 data/               提取的数据、物品图标缓存、本地配置、关注列表和成就记录（自动生成）
-logs/               GSI 诊断记录（自动生成）
+logs/               运行日志和 GSI 诊断记录（自动生成）
 ```

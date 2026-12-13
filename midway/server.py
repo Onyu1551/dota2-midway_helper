@@ -578,6 +578,12 @@ class _Server(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+    def handle_error(self, request, client_address):
+        # 浏览器关掉页面、请求半路断开都会抛连接错误，不算 bug，不写进运行日志
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def serve(app: App, host: str, port: int) -> tuple[ThreadingHTTPServer, threading.Event]:
     httpd = _Server((host, port), make_handler(app))

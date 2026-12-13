@@ -456,7 +456,8 @@ function render(adv) {
 
   const m = st.meta || {};
   const tj = m.tujian_built ? `<a href="https://miluantujian.com/" target="_blank" rel="noopener">迷乱奇境图鉴</a>（${esc(m.tujian_built)}，玩家整理，以游戏内为准）` : '';
-  $('#foot').innerHTML = `游戏数据：客户端 ${esc(m.client_version || '?')}，提取于 ${esc(m.gamedata_built || '?')}。` +
+  $('#foot').innerHTML = (m.app_version ? `助手 v${esc(m.app_version)}。` : '') +
+    `游戏数据：客户端 ${esc(m.client_version || '?')}，提取于 ${esc(m.gamedata_built || '?')}。` +
     (adv.pool_source === 'game'
       ? `英雄商店池、纪念品池、限时特惠和商店规则来自本机游戏文件${tj ? '；技能强化数值来自' + tj : ''}。`
       : (tj ? `英雄商店池与强化数值来自${tj}。` : '')) +

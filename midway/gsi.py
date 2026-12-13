@@ -197,6 +197,12 @@ def check_flag(options: str | None) -> dict:
     return {"ok": False, "problem": "missing", "found": None}
 
 
+def account_label(account: str) -> str:
+    """Steam 账号只显示后 4 位（和 Steam 好友代码的末尾一样，自己认得出来，发日志给别人也不暴露整串）。"""
+    account = str(account or "")
+    return "…" + account[-4:] if len(account) > 4 else account
+
+
 def flag_hint(chk: dict, where: str = "Steam 启动选项") -> str:
     """把 check_flag 的结果说成一句话。"""
     if chk.get("problem") == "missing":
@@ -214,8 +220,8 @@ def launch_hints(launch: list[dict], generic: bool = True) -> list[str]:
     wrong = [x for x in launch if (x.get("flag") or {}).get("problem") not in (None, "missing")]
     if wrong:
         multi = len(launch) > 1
-        return [flag_hint(x["flag"], f"Steam 账号 {x['account']} 的启动选项" if multi else "Steam 启动选项")
-                for x in wrong]
+        return [flag_hint(x["flag"], f"Steam 账号 {account_label(x['account'])} 的启动选项" if multi
+                          else "Steam 启动选项") for x in wrong]
     if not generic:
         return []
     return [f"Steam 设置里没找到 {LAUNCH_FLAG}：Steam 库 → 右键 Dota 2 →「属性」→「启动选项」里加上它。"

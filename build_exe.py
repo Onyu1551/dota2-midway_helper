@@ -1,9 +1,10 @@
 """把助手打包成不用装 Python 的 Windows 免安装版（PyInstaller，文件夹模式）。
 
-用法：python build_exe.py 1.0.0
+用法：python build_exe.py            版本号取 midway/__init__.py 里的 __version__
+      python build_exe.py 1.0.1      写了版本号时必须和 __version__ 一致，免得压缩包名和程序里显示的对不上
 输出：
   dist/MidwayHelper/                          程序文件夹，双击里面的 MidwayHelper.exe
-  dist/MidwayHelper-v1.0.0-windows-x64.zip    发布用的压缩包，上传到 GitHub Release
+  dist/MidwayHelper-v1.0.1-windows-x64.zip    发布用的压缩包，上传到 GitHub Release
 打包工具装在 build/venv 里，不影响本机的 Python；助手运行时仍然只用标准库。
 国内下载 PyInstaller 慢的话，先设置镜像：set PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 """
@@ -42,7 +43,11 @@ GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
 告诉你具体原因（比如启动选项拼错了、用了全角符号、改完没重启游戏）。
 启动选项要一字不差地写 -gamestateintegration（英文半角）；进游戏后圆标变绿就说明没问题。
 
-数据和设置保存在本文件夹的 data\\ 里，诊断记录在 logs\\ 里，不要发给别人。
+出了问题想反馈：把本文件夹 logs\\ 里的 helper.log（运行日志，命令行窗口里显示过的内容和报错都在里面）
+和 gsi_events.log 发给作者。这两个文件里没有令牌，Steam 账号只显示后 4 位；
+同一个文件夹里的 last_gsi.json、last_gsi_ingame.json 有你的 SteamID 和游戏昵称，不要公开贴出来。
+
+数据和设置保存在本文件夹的 data\\ 里，里面有 GSI 令牌和成就记录，不要发给别人。
 升级到新版本时，把旧版文件夹里的 data 文件夹复制到新版文件夹里，关注列表、成就记录和设置都会保留；
 不复制也能用，只是要再重启一次 Dota 2。
 完整说明见项目 GitHub 页面上的 README。
@@ -90,9 +95,14 @@ def main() -> int:
     if sys.platform != "win32":
         print("只能在 Windows 上打包。")
         return 1
-    version = sys.argv[1] if len(sys.argv) > 1 else "dev"
-    if not version.startswith("v") and version != "dev":
-        version = "v" + version
+    sys.path.insert(0, ROOT)
+    from midway import __version__
+
+    want = sys.argv[1].lstrip("v") if len(sys.argv) > 1 else __version__
+    if want != __version__:
+        print(f"版本号对不上：命令里写的是 {want}，midway/__init__.py 里是 {__version__}。先改 __version__ 再打包。")
+        return 1
+    version = "v" + __version__
     app = build(venv_python())
     zpath = package(app, version)
     size = os.path.getsize(zpath) / 1024 / 1024

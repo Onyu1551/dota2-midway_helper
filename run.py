@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 
-from midway import advisor, config, diagnose, gamedata, gsi, overlay, paths, server, tujian
+from midway import __version__, advisor, config, diagnose, gamedata, gsi, overlay, paths, runlog, server, tujian
 from midway.icons import IconStore
 from midway.progress import Progress
 from midway.watchlist import Watchlist
@@ -75,7 +75,10 @@ def main() -> int:
     if paths.FROZEN and overlay.own_console():
         args.minimize_console = True  # 双击 exe：和 启动助手.bat 一样，悬浮图标出来后把命令行窗口最小化
 
-    print("== 迷乱奇境实时出装助手 ==")
+    log_path = runlog.start()  # 之后命令行里显示的内容（含报错）同时写进 logs/helper.log
+    print(f"== 迷乱奇境实时出装助手 v{__version__} ==")
+    if log_path:
+        print(f"运行日志：{log_path}（出问题时把它发给作者）")
     cfg = config.ensure(args.port)
     dota = paths.dota_dir()
     print(f"Dota 2 目录：{dota or '未找到（可设置环境变量 DOTA_DIR）'}")
@@ -107,7 +110,7 @@ def main() -> int:
     launch = gsi.launch_options(diagnose.steam_configs(running))
     if launch:
         for x in launch:
-            print(f"Steam 账号 {x['account']} 的 Dota 2 启动选项：{x['options'] or '（空）'}")
+            print(f"Steam 账号 {gsi.account_label(x['account'])} 的 Dota 2 启动选项：{x['options'] or '（空）'}")
         hints = gsi.launch_hints(launch)
         if hints:
             print("[需要你操作] " + hints[0])
@@ -132,6 +135,7 @@ def main() -> int:
     s = prog.summary()
     print(f"成就记录：已完成 {s['done_count']}/{s['total']}，古董已打造 {s['antiques']['count']}/{s['antiques']['target']}")
     app = server.App(cat, cfg["token"], meta={
+        "app_version": __version__,
         "client_version": data.get("game", {}).get("client_version"),
         "gamedata_built": data.get("built_at"),
         "tujian_built": tj.get("built") if tj else None,
