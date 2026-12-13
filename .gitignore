@@ -1,0 +1,17 @@
+# 个人数据和本机生成的数据，不上传：
+#   data/config.json   GSI 令牌、悬浮窗位置
+#   data/progress.json 成就记录（含 Steam 账号 ID）
+#   data/watchlist.json 关注列表
+#   其余是从本机游戏文件提取的数据、图标缓存和图鉴缓存，第一次运行时会自动生成
+data/
+# GSI 诊断记录（含 SteamID、玩家名）
+logs/
+
+# Python
+__pycache__/
+*.pyc
+
+# 临时文件
+*.tmp
+_scratch/
+.playwright-mcp/

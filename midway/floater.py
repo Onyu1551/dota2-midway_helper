@@ -1,0 +1,884 @@
+"""游戏内悬浮图标。
+
+屏幕边上一个可拖动的小圆标：
+  - 灰圈：还没收到游戏数据；绿圈：已连上游戏；蓝圈：手动模式。
+  - 有马上能合成的东西时变成绿色实心并显示数量；新出现可合成的物品时闪几下。
+点一下展开精简建议面板，再点一下收起；面板里的「详情」打开完整网页。
+
+只用 tkinter（Python 自带）。Windows 上窗口置顶、不进任务栏、点击时不抢游戏焦点。
+要盖在游戏上面，Dota 2 需要「无边框窗口」显示模式。
+"""
+from __future__ import annotations
+
+import base64
+import re
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+
+from . import hotkeys, overlay
+from .itemstats import VAL_CLOSE, VAL_OPEN
+
+C = {
+    "bg": "#12141a", "card": "#1b1e27", "line": "#3b4252", "btn": "#252a36",
+    "text": "#e6e8ee", "dim": "#9aa1b2", "ok": "#4cc38a", "warn": "#e9b44c", "info": "#5aa9e6",
+    "aug": "#b98cf0", "bad": "#e5675a", "gold": "#f2c94c", "note_fg": "#f3d48b", "note_bg": "#3a2f17",
+    "badge": "#2f8f5f", "badge_ring": "#7ee0ad", "ready": "#8a6a1c",
+    "tip": "#0d0f14", "stat": "#9be2bf", "ab": "#d9c3ff", "hint": "#6b7385",
+}
+ITEM_ICON_H = 18  # 面板里物品图标的高度（逻辑像素）
+TIP_ICON_H = 36   # 数值卡片里的图标高度
+TIP_W = 300
+RING = {"wait": "#596070", "menu": "#3d8f6a", "live": "#4cc38a", "manual": "#5aa9e6"}
+KEY = "#ff00fe"  # 透明色：Windows 下这个颜色的像素完全透明，圆标四角不会挡住游戏
+ICON = 52  # 图标直径（逻辑像素，会按系统缩放放大）
+PANEL_W = 360
+MAX_PANEL_RATIO = 0.7  # 面板最高占屏幕工作区的比例，超出部分用滚轮滚动
+FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
+# 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
+WINDOW_NAME = "MidwayHelperFloat"
+
+
+def _fmt(n) -> str:
+    return "?" if n is None else f"{int(n):,}"
+
+
+def _num(x) -> str:
+    """权重系数：12.0 → 12，0.04 → 0.04。"""
+    return f"{x:g}" if isinstance(x, (int, float)) else str(x)
+
+
+def _missing_text(e: dict, max_groups: int = 2) -> list[tuple]:
+    """「缺 散华 2,000」「缺 护腕×2、掠夺者之斧 共 3,810」；缺得多时只写件数和总价。"""
+    groups = e.get("missing_groups")
+    if groups is None:
+        groups = [{"name": m["name"], "cn": m["cn"], "cost": m["cost"], "count": 1} for m in e.get("missing") or []]
+    if not groups:
+        return []
+
+    def label(g):
+        return g["cn"] + (f"×{g['count']}" if g.get("count", 1) > 1 else "")
+
+    if len(groups) == 1:
+        g = groups[0]
+        return [("  缺 ", "dim"), (f"{label(g)} {_fmt(g['cost'] * g.get('count', 1))}", "gold", g["name"])]
+    if len(groups) <= max_groups:
+        segs = [("  缺 ", "dim")]
+        for i, g in enumerate(groups):
+            if i:
+                segs.append(("、", "dim"))
+            segs.append((label(g), "gold", g["name"]))
+        return segs + [(f" 共 {_fmt(e.get('remaining'))}", "dim")]
+    return [(f"  缺 {sum(g.get('count', 1) for g in groups)} 件，共 {_fmt(e.get('remaining'))}", "dim")]
+
+
+def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5, max_watch: int = 5) -> dict:
+    """把建议数据整理成悬浮图标和面板要显示的内容。纯函数，不依赖 tkinter，便于测试。
+
+    返回：state（图标圈颜色）、badge / badge_kind（圆标数字：能从物品栏合成的件数；没有时是配件已齐、
+    等商店刷出的古董件数）、craft_names / ready_names、header、gold_text，
+    以及 lines：每行是 [(文字, 样式标签) 或 (文字, 样式标签, 物品名), ...]；
+    带物品名的片段会显示图标（样式为 name 时）并能悬停查看数值。
+    """
+    st = adv.get("status") or {}
+    hero = adv.get("hero")
+    gold = adv.get("gold")
+    manual = st.get("mode") == "manual"
+    if manual:
+        state = "manual"
+    elif not st.get("connected"):
+        state = "wait"
+    elif not hero:
+        state = "menu"
+    else:
+        state = "live"
+
+    def money(cost, ok):
+        if ok is None or not cost:
+            return []
+        return [("  钱够", "ok")] if ok else [(f"  差 {_fmt(cost - (gold or 0))}", "bad")]
+
+    def ach_tag(e):
+        return [(" 成就+1", "gold")] if e.get("ach_new") else []
+
+    settings = adv.get("settings") or {}
+    keys = settings.get("hotkeys") or {}
+    lines: list[list[tuple[str, str]]] = []
+    if settings.get("click_through"):
+        ct = keys.get("click_through") or {}
+        how = "点圆标" + (f"或按 {ct['keys']} " if ct.get("ok") else "")
+        lines.append([(f"鼠标穿透中：面板不响应鼠标，{how}恢复", "note")])
+    lines += [[(n, "note")] for n in st.get("notes") or []]
+    bad_keys = [k["keys"] for k in keys.values() if not k.get("ok")]
+    if bad_keys:
+        lines.append([(f"快捷键 {'、'.join(bad_keys)} 被占用，可以在 data/config.json 的 hotkeys 里换", "note")])
+    watch = adv.get("watch") or []
+    craft_all = [e for e in adv.get("craftable") or [] if e.get("relevant") or e.get("in_pool")]
+    ready_all = [e for e in adv.get("ready") or [] if e.get("relevant") or e.get("in_pool")]
+    # 关注的物品已经在「关注」里单独显示，下面几个列表不再重复（圆标数字仍然算上）
+    craft = [e for e in craft_all if not e.get("watched")]
+    ready = [e for e in ready_all if not e.get("watched")]
+    near = [e for e in adv.get("near") or [] if not e.get("watched")]
+    shop = adv.get("shopping") or []
+    weights = adv.get("shop_weights") or {}
+
+    def scroll_cost(e):
+        if not e.get("scroll_total"):
+            return []
+        return [(f"  卷轴 {_fmt(e['scroll_total'])}", "gold")] + money(e.get("remaining"), e.get("affordable"))
+
+    def unlikely(e):
+        return [("  钱不够买缺件，商店很少刷出它", "bad")] if e.get("unlikely") else []
+
+    if hero or manual:
+        if watch:
+            lines.append([("关注", "h_star")])
+            for e in watch[:max_watch]:
+                seg = [("★ ", "gold"), (e["cn"], "name", e["name"])] + ach_tag(e)
+                if e.get("owned"):
+                    seg.append(("  已拥有", "ok"))
+                elif e.get("state") == "craftable":
+                    seg += [("  配件齐了，能从物品栏合成", "ok")] + scroll_cost(e)
+                elif e.get("state") == "ready":
+                    seg += [("  配件齐了，等商店刷出", "ok")] + scroll_cost(e)
+                else:
+                    seg += [(f" {round((e.get('progress') or 0) * 100)}%", "dim")] + _missing_text(e) + unlikely(e)
+                lines.append(seg)
+            if len(watch) > max_watch:
+                lines.append([(f"…还关注了 {len(watch) - max_watch} 件，点「详情」查看", "dim")])
+        if craft:
+            lines.append([("现在就能合成", "h_ok")])
+            for e in craft[:max_craft]:
+                seg = [("• ", "ok"), (e["cn"], "name", e["name"])] + ach_tag(e)
+                seg += scroll_cost(e) or [("  直接合成", "ok")]
+                steps = len(e.get("steps") or [])
+                if steps > 1:
+                    seg.append((f"（分 {steps} 步）", "dim"))
+                if e.get("leads_to"):
+                    seg.append(("  → " + "、".join(t["cn"] for t in e["leads_to"]), "dim"))
+                lines.append(seg)
+            if len(craft) > max_craft:
+                lines.append([(f"…还有 {len(craft) - max_craft} 件，点「详情」查看", "dim")])
+        if ready:
+            lines.append([("配件已齐，等商店刷出", "h_ok")])
+            for e in ready[:max_craft]:
+                seg = [("• ", "ok"), (e["cn"], "name", e["name"])] + ach_tag(e)
+                before = [s["cn"] for s in (e.get("offer_steps") or [])[:-1]]
+                if before:
+                    seg.append((f"  要先刷出 {'、'.join(before)}", "dim"))
+                lines.append(seg + scroll_cost(e))
+            if weights.get("antique_completable"):
+                lines.append([(f"古董不能从物品栏合成；配件齐了以后，商店刷出它的权重 ×{_num(weights['antique_completable'])}",
+                               "dim")])
+        if near:
+            lines.append([("差一点就能合成", "h_warn")])
+            for e in near[:max_near]:
+                seg = [("• ", "warn"), (e["cn"], "name", e["name"])] + ach_tag(e) + \
+                      [(f" {round((e.get('progress') or 0) * 100)}%", "dim")]
+                lines.append(seg + _missing_text(e) + unlikely(e))
+        if shop:
+            lines.append([("商店里看到就买", "h_info")])
+            for s in shop[:max_shop]:
+                name = s["cn"] + (f" ×{s['count']}" if (s.get("count") or 1) > 1 else "")
+                seg = [("• ", "info"), (name, "name", s["name"]), (f" {_fmt(s.get('cost'))}", "gold")]
+                seg += money(s.get("cost"), s.get("affordable"))
+                if s.get("completes"):
+                    done = [t["cn"] + ("（配件齐，等刷出）" if t.get("shop_only") else "") for t in s["completes"]]
+                    seg.append(("  → " + "、".join(done), "ok"))
+                    if any(t.get("ach_new") for t in s["completes"]):
+                        seg.append(("（成就+1）", "gold"))
+                elif s.get("targets"):
+                    seg.append(("  推进 " + "、".join(dict.fromkeys(t["cn"] for t in s["targets"])), "dim"))
+                lines.append(seg)
+        aug = adv.get("augments") or {}
+        top = [g for g in aug.get("abilities") or [] if (g.get("level") or 0) > 0][:2]
+        aug_lines = []
+        if top:
+            aug_lines.append([("优先拿 ", "dim"), ("、".join(f"{g['cn']} Lv{g['level']}" for g in top), "aug"),
+                              (" 的强化", "dim")])
+        if aug.get("owned"):
+            aug_lines.append([(f"背包里有 {len(aug['owned'])} 个强化还没镶嵌", "aug")])
+        if aug_lines:
+            lines.append([("强化", "h_aug")])
+            lines += aug_lines
+        if not (watch or craft_all or ready_all or near or shop):
+            lines.append([("身上的物品还没凑出合成路线，买到第一个组件后这里会提示。", "dim")])
+        anti = (adv.get("progress") or {}).get("antiques") or {}
+        if anti and not anti.get("complete"):
+            lines.append([("成就：打造古董 ", "dim"), (f"{anti.get('count', 0)}/{anti.get('target', 0)}", "gold"),
+                          ("（标「成就+1」的是还没打造过的）", "dim")])
+    elif state == "wait":
+        lines.append([("收不到数据时，可以点「详情」用手动模式输入物品。", "dim")])
+
+    if hero:
+        header = (hero.get("cn") or "?") + (f" Lv{hero['level']}" if hero.get("level") else "")
+    else:
+        header = "手动模式" if manual else "迷乱奇境助手"
+    return {
+        "state": state,
+        "badge": len(craft_all) or len(ready_all),
+        "badge_kind": "craft" if craft_all else ("ready" if ready_all else ""),
+        "craft_names": [e["name"] for e in craft_all],
+        "ready_names": [e["name"] for e in ready_all],
+        "header": header,
+        "gold_text": f"{_fmt(gold)} 金" if gold is not None else "",
+        "lines": lines,
+    }
+
+
+class Floater:
+    def __init__(self, app, open_details, cfg: dict, save_cfg=None, log=print, use_hotkeys: bool = True):
+        overlay.set_dpi_aware()
+        self.app = app
+        self.open_details = open_details
+        self.cfg = cfg
+        self.save_cfg = save_cfg or (lambda c: None)
+        self.log = log
+        self._hidden_user = False  # 快捷键隐藏
+        self._hidden_auto = False  # 「只在 Dota 在前台时显示」时，切出游戏自动隐藏
+        self._click_through = bool((cfg.get("floater") or {}).get("click_through"))
+        self.root = tk.Tk(className=WINDOW_NAME)
+        self.root.withdraw()
+        self.root.title(WINDOW_NAME)
+        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        self.panel_open = False
+        self.icon_hwnd = self.panel_hwnd = None
+        self._stop = False
+        self._drag = None
+        self._view: dict | None = None
+        self._seen = None
+        self._last_refresh = 0.0
+        self._last_top = 0.0
+        self._prev_craft: set | None = None
+        self._flash_left = 0
+        self._panel_h = self.px(160)
+        self._err_logged = False
+        self.icons = getattr(app, "icons", None)
+        self._images: dict[tuple[str, int], tk.PhotoImage | None] = {}
+        self._tip_item: str | None = None
+        self._tip_hide_job = None
+        self._tip_h = self.px(120)
+        self._tip_y = 0  # 卡片上次对齐的鼠标所在行（屏幕坐标），重新量高度后按它重新摆放
+        self.tip_hwnd = None
+        self._init_fonts()
+        self._build_icon()
+        self._build_panel()
+        self._build_tip()
+        self.hk = hotkeys.Hotkeys(cfg.get("hotkeys"), log=log) if use_hotkeys else None
+        if self.hk and hasattr(app, "hotkeys"):
+            app.hotkeys = self.hk.status
+
+    def px(self, v: float) -> int:
+        return int(round(v * self.scale))
+
+    # ---------------------------------------------------------------- 构建窗口
+    def _init_fonts(self):
+        fams = set(tkfont.families(self.root))
+        fam = next((f for f in FONTS if f in fams), "TkDefaultFont")
+
+        def mk(size, weight="normal"):
+            return tkfont.Font(root=self.root, family=fam, size=size, weight=weight)
+
+        self.f_body, self.f_bold, self.f_head = mk(9), mk(9, "bold"), mk(10, "bold")
+        self.f_num, self.f_char, self.f_tiny = mk(15, "bold"), mk(14, "bold"), mk(7)
+
+    def _build_icon(self):
+        r = self.root
+        r.overrideredirect(True)
+        r.attributes("-topmost", True)
+        size = self.px(ICON)
+        bg = KEY if overlay.IS_WIN else C["bg"]
+        r.configure(bg=bg)
+        if overlay.IS_WIN:
+            r.attributes("-transparentcolor", KEY)
+        cv = self.cv = tk.Canvas(r, width=size, height=size, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        cv.pack()
+        m = self.px(3)
+        self._oval = cv.create_oval(m, m, size - m, size - m, fill=C["card"], outline=RING["wait"],
+                                    width=max(2, self.px(3)))
+        self._t_main = cv.create_text(size / 2, size / 2, text="迷", fill=C["dim"], font=self.f_char)
+        self._t_sub = cv.create_text(size / 2, size * 0.74, text="", fill=C["text"], font=self.f_tiny)
+        cv.bind("<ButtonPress-1>", self._press)
+        cv.bind("<B1-Motion>", self._motion)
+        cv.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=True))
+        cv.bind("<ButtonRelease-3>", lambda e: self.toggle())
+        x, y = self._initial_pos(size)
+        # 图标位置以这里记录的为准：geometry() 改位置后 winfo_x() 要等窗口系统处理完才会更新
+        self._pos = (x, y)
+        r.geometry(f"{size}x{size}+{x}+{y}")
+        r.deiconify()
+        r.update_idletasks()
+        self.icon_hwnd = overlay.make_overlay_window(r)
+
+    def _build_panel(self):
+        p = self.panel = tk.Toplevel(self.root)
+        p.withdraw()
+        p.title(WINDOW_NAME)
+        p.overrideredirect(True)
+        p.attributes("-topmost", True)
+        # 面板不透明：游戏画面花哨时半透明会让文字难认
+        p.configure(bg=C["line"])
+        inner = tk.Frame(p, bg=C["bg"])
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        head = self.head = tk.Frame(inner, bg=C["bg"], cursor="fleur")
+        head.pack(fill="x", padx=self.px(10), pady=(self.px(7), self.px(3)))
+        self.l_hero = tk.Label(head, text="", font=self.f_head, fg=C["text"], bg=C["bg"], anchor="w")
+        self.l_hero.pack(side="left")
+        self.l_gold = tk.Label(head, text="", font=self.f_bold, fg=C["gold"], bg=C["bg"])
+        self.l_gold.pack(side="left", padx=(self.px(6), 0))
+        for text, cmd in (("退出", self._quit), ("收起", self.toggle), ("详情", self._details),
+                          ("穿透", lambda: self.set_click_through(True))):
+            b = tk.Label(head, text=text, font=self.f_body, fg=C["dim"], bg=C["btn"], cursor="hand2",
+                         padx=self.px(6), pady=self.px(1))
+            b.pack(side="right", padx=(self.px(4), 0))
+            b.bind("<ButtonRelease-1>", lambda e, c=cmd: c())
+            b.bind("<Enter>", lambda e, w=b: w.configure(fg=C["text"]))
+            b.bind("<Leave>", lambda e, w=b: w.configure(fg=C["dim"]))
+        # 拖动面板标题栏也能移动（图标跟着走）
+        for w in (head, self.l_hero, self.l_gold):
+            w.bind("<ButtonPress-1>", self._press)
+            w.bind("<B1-Motion>", self._motion)
+            w.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=False))
+
+        t = self.txt = tk.Text(inner, wrap="word", font=self.f_body, bg=C["bg"], fg=C["text"], bd=0,
+                               highlightthickness=0, padx=self.px(10), pady=self.px(2), cursor="arrow",
+                               spacing1=self.px(1), spacing3=self.px(1), takefocus=0,
+                               selectbackground=C["bg"], inactiveselectbackground=C["bg"])
+        t.pack(fill="both", expand=True, pady=(0, self.px(6)))
+        for tag, opts in {
+            "name": {"font": self.f_bold, "foreground": C["text"]},
+            "dim": {"foreground": C["dim"]}, "gold": {"foreground": C["gold"]},
+            "ok": {"foreground": C["ok"]}, "bad": {"foreground": C["bad"]},
+            "warn": {"foreground": C["warn"]}, "info": {"foreground": C["info"]}, "aug": {"foreground": C["aug"]},
+            "note": {"foreground": C["note_fg"], "background": C["note_bg"], "spacing1": self.px(2),
+                     "spacing3": self.px(2)},
+            "entry": {"lmargin2": self.px(12)},
+        }.items():
+            t.tag_configure(tag, **opts)
+        for tag, color in (("h_ok", C["ok"]), ("h_warn", C["warn"]), ("h_info", C["info"]), ("h_aug", C["aug"]),
+                           ("h_star", C["gold"])):
+            t.tag_configure(tag, font=self.f_bold, foreground=color, spacing1=self.px(7))
+        for seq in ("<Button-1>", "<B1-Motion>", "<Double-1>", "<Triple-1>"):
+            t.bind(seq, lambda e: "break")  # 只读展示，禁止选中文字
+        # 面板第一次显示时文字区的实际宽度要等窗口真正铺开后才确定，宽度变化时重新量高度
+        self._text_w = 0
+        t.bind("<Configure>", self._on_text_configure)
+        # 鼠标移到物品名上显示数值卡片
+        t.tag_bind("item", "<Enter>", self._tip_enter)
+        t.tag_bind("item", "<Motion>", self._tip_enter)
+        t.tag_bind("item", "<Leave>", self._tip_leave)
+        t.bind("<Leave>", self._tip_leave, add="+")
+        # 右键物品名：加入 / 取消关注
+        t.tag_bind("item", "<ButtonRelease-3>", self._toggle_watch_at)
+        t.configure(state="disabled")
+
+    def _build_tip(self):
+        tp = self.tip = tk.Toplevel(self.root)
+        tp.withdraw()
+        tp.title(WINDOW_NAME)
+        tp.overrideredirect(True)
+        tp.attributes("-topmost", True)
+        tp.configure(bg=C["line"])
+        t = self.tip_txt = tk.Text(tp, wrap="word", font=self.f_body, bg=C["tip"], fg=C["text"], bd=0,
+                                   highlightthickness=0, padx=self.px(10), pady=self.px(8), cursor="arrow",
+                                   spacing1=self.px(1), spacing3=self.px(1), takefocus=0, width=1, height=1)
+        t.pack(fill="both", expand=True, padx=1, pady=1)
+        for tag, opts in {
+            "t_name": {"font": self.f_head, "foreground": C["text"]},
+            "t_sub": {"foreground": C["gold"]},
+            "t_v": {"font": self.f_bold, "foreground": C["stat"]},
+            "t_ab": {"font": self.f_bold, "foreground": C["ab"], "spacing1": self.px(6)},
+            "t_val": {"font": self.f_bold, "foreground": "#ffffff"},
+            "t_dim": {"foreground": C["dim"]},
+            "t_hint": {"foreground": C["hint"]},
+            "t_gap": {"spacing1": self.px(6)},
+        }.items():
+            t.tag_configure(tag, **opts)
+        self._tip_w = 0
+        t.bind("<Configure>", self._on_tip_configure)
+        t.configure(state="disabled")
+        # Tk 不给从没显示过的窗口排版（文字区宽度一直是 1 像素），第一次悬停会量出几千像素高的卡片。
+        # 先在屏幕外显示一次让它按实际宽度排好版，之后隐藏状态下也能量准
+        tp.geometry(f"{self.px(TIP_W)}x{self._tip_h}+-32000+-32000")
+        tp.deiconify()
+        tp.update_idletasks()
+        self.tip_hwnd = overlay.make_overlay_window(tp)
+        tp.withdraw()
+
+    def _initial_pos(self, size: int) -> tuple[int, int]:
+        f = self.cfg.get("floater") or {}
+        x, y = f.get("x"), f.get("y")
+        if isinstance(x, int) and isinstance(y, int) and overlay.point_visible(x + size // 2, y + size // 2):
+            return x, y
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        left, top, right, bottom = overlay.work_area(sw // 2, sh // 2) or (0, 0, sw, sh)
+        return right - size - self.px(16), top + int((bottom - top) * 0.3)
+
+    # ---------------------------------------------------------------- 绘制
+    def _paint_icon(self, view: dict, flash: bool = False):
+        cv, size = self.cv, self.px(ICON)
+        n = view["badge"]
+        if n:
+            # 绿色：能从物品栏合成；金色：古董配件已齐，等商店刷出
+            ready = view.get("badge_kind") == "ready"
+            fill, ring = (C["ready"], C["gold"]) if ready else (C["badge"], C["badge_ring"])
+            fg = C["card"] if flash else "#ffffff"
+            cv.itemconfigure(self._oval, fill=C["gold"] if flash else fill, outline=ring)
+            cv.itemconfigure(self._t_main, text=str(n) if n < 100 else "99+", fill=fg, font=self.f_num)
+            cv.coords(self._t_main, size / 2, size * 0.42)
+            cv.itemconfigure(self._t_sub, text="待刷出" if ready else "可合成", fill=fg)
+        else:
+            cv.itemconfigure(self._oval, fill=C["card"], outline=RING.get(view["state"], RING["wait"]))
+            cv.itemconfigure(self._t_main, text="迷", font=self.f_char,
+                             fill=C["dim"] if view["state"] == "wait" else C["text"])
+            cv.coords(self._t_main, size / 2, size / 2)
+            cv.itemconfigure(self._t_sub, text="")
+
+    def _start_flash(self):
+        running = self._flash_left > 0
+        self._flash_left = 8
+        if not running:
+            self._flash_step()
+
+    def _flash_step(self):
+        if not self._view:
+            return
+        if self._flash_left <= 0:
+            self._paint_icon(self._view)
+            return
+        self._flash_left -= 1
+        self._paint_icon(self._view, flash=self._flash_left % 2 == 1)
+        self.root.after(250, self._flash_step)
+
+    def _render_panel(self):
+        v = self._view
+        if v is None:
+            return
+        self.l_hero.configure(text=v["header"])
+        self.l_gold.configure(text=v["gold_text"])
+        t = self.txt
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        for i, line in enumerate(v["lines"]):
+            first = line[0][1] if line else ""
+            extra = () if first.startswith("h_") or first == "note" else ("entry",)
+            for seg in line:
+                text, tag = seg[0], seg[1]
+                item = seg[2] if len(seg) > 2 else None
+                tags = (tag, *extra) + (("item", f"it:{item}") if item else ())
+                if item and tag == "name":
+                    img = self._image(item, ITEM_ICON_H)
+                    if img is not None:
+                        idx = t.index("end-1c")
+                        t.image_create("end", image=img, padx=self.px(2), align="center")
+                        for tg in tags[1:]:
+                            t.tag_add(tg, idx)
+                t.insert("end", text, tags)
+            if i < len(v["lines"]) - 1:
+                t.insert("end", "\n", extra)
+        t.configure(state="disabled")
+        self._fit_panel()
+        if self._tip_item:
+            self.root.after(60, self._recheck_tip)
+
+    # ---------------------------------------------------------------- 图标与数值卡片
+    def _image(self, name: str, height: int):
+        """面板/卡片里用的物品图标（按 DPI 缩放到指定高度），拿不到时返回 None。"""
+        key = (name, height)
+        if key not in self._images:
+            img = None
+            data = self.icons.png(name, self.px(height)) if self.icons else None
+            if data:
+                try:
+                    img = tk.PhotoImage(master=self.root, data=base64.b64encode(data).decode("ascii"), format="png")
+                except tk.TclError:
+                    img = None
+            self._images[key] = img
+        return self._images[key]
+
+    def _item_at(self, x: int, y: int) -> str | None:
+        for tg in self.txt.tag_names(f"@{x},{y}"):
+            if tg.startswith("it:"):
+                return tg[3:]
+        return None
+
+    def _tip_enter(self, event):
+        name = self._item_at(event.x, event.y)
+        if not name:
+            return
+        if self._tip_hide_job:
+            self.root.after_cancel(self._tip_hide_job)
+            self._tip_hide_job = None
+        if name != self._tip_item:
+            self._render_tip(name)
+        self._place_tip(event.y_root)
+
+    def _tip_leave(self, _event=None):
+        if self._tip_item and not self._tip_hide_job:
+            self._tip_hide_job = self.root.after(150, self._hide_tip)
+
+    def _hide_tip(self):
+        self._tip_hide_job = None
+        self._tip_item = None
+        self.tip.withdraw()
+
+    def _recheck_tip(self):
+        """面板内容刷新后，鼠标下面可能已经不是那件物品了。"""
+        if not self._tip_item:
+            return
+        px, py = self.root.winfo_pointerxy()
+        t = self.txt
+        x, y = px - t.winfo_rootx(), py - t.winfo_rooty()
+        inside = 0 <= x < t.winfo_width() and 0 <= y < t.winfo_height()
+        name = self._item_at(x, y) if inside and self.panel_open else None
+        if not name:
+            self._hide_tip()
+        elif name != self._tip_item:
+            self._render_tip(name)
+            self._place_tip(py)
+
+    def _render_tip(self, name: str):
+        cat = self.app.cat
+        it = cat.items.get(name) or {}
+        st = it.get("stats") or {}
+        t = self.tip_txt
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        img = self._image(name, TIP_ICON_H)
+        if img is not None:
+            t.image_create("end", image=img, align="center")
+            t.insert("end", "  ")
+        t.insert("end", cat.cn(name), "t_name")
+        sub = (["古董"] if it.get("kind") == "antique" else []) + ([f"{_fmt(cat.price(name))} 金"] if cat.price(name) else [])
+        if sub:
+            t.insert("end", "  " + " · ".join(sub), "t_sub")
+        for i, line in enumerate(st.get("lines") or []):
+            t.insert("end", "\n", ("t_gap",) if i == 0 else ())
+            t.insert("end", line["sign"] + line["value"], "t_v")
+            t.insert("end", " " + line["label"])
+        for ab in st.get("abilities") or []:
+            if ab.get("title"):
+                t.insert("end", "\n" + ab["title"], "t_ab")
+            t.insert("end", "\n", () if ab.get("title") else ("t_gap",))
+            self._insert_marked(ab.get("text", ""))
+        cd = [x for x in (st.get("cooldown") and f"冷却 {st['cooldown']} 秒",
+                          st.get("manacost") and f"魔法消耗 {st['manacost']}") if x]
+        if cd:
+            t.insert("end", "\n" + " · ".join(cd), ("t_dim", "t_gap"))
+        for note in st.get("notes") or []:
+            t.insert("end", "\n", ("t_gap",))
+            self._insert_marked(note, "t_dim")
+        recipes = it.get("recipes") or []
+
+        def route(r):
+            return " + ".join(cat.cn(p.rstrip("*")) for p in r["parts"]) + (f" + 卷轴 {_fmt(r['scroll'])}" if r["scroll"] else "")
+
+        if len(recipes) == 1:
+            t.insert("end", "\n合成：" + route(recipes[0]), ("t_dim", "t_gap"))
+        elif recipes:  # 多套配方（极、臂甲、动力鞋……）全部列出
+            t.insert("end", f"\n合成（{len(recipes)} 种配方任选一种）：", ("t_dim", "t_gap"))
+            for r in recipes:
+                t.insert("end", "\n· " + route(r), ("t_dim",))
+        if cat.shop_only(name) and recipes:
+            t.insert("end", "\n不能从物品栏合成，配件齐了也要等商店刷出它", ("t_dim", "t_gap"))
+        if getattr(self.app, "watchlist", None) is not None:
+            t.insert("end", "\n右键物品名：加入 / 取消关注", ("t_hint", "t_gap"))
+        t.configure(state="disabled")
+        self._tip_item = name
+        self._fit_tip()
+
+    def _insert_marked(self, text: str, base: str | None = None):
+        """说明文字里 ⟦数值⟧ 加粗显示。"""
+        t = self.tip_txt
+        for i, part in enumerate(re.split(f"[{VAL_OPEN}{VAL_CLOSE}]", text)):
+            if part:
+                t.insert("end", part, ("t_val",) if i % 2 else ((base,) if base else ()))
+
+    def _on_tip_configure(self, e):
+        if e.width != self._tip_w:
+            self._tip_w = e.width
+            if self._tip_item:
+                self.root.after_idle(self._refit_tip)
+
+    def _refit_tip(self):
+        """文字区宽度变了（比如系统缩放变化）：重量高度，并按新高度重新摆放卡片。"""
+        self._fit_tip()
+        if self._tip_item and self.tip.winfo_viewable():
+            self._place_tip(self._tip_y)
+
+    def _fit_tip(self):
+        """按当前内容量出卡片高度，存到 _tip_h，由 _place_tip 使用。"""
+        t = self.tip_txt
+        self.tip.update_idletasks()
+        try:
+            t.tk.call(t._w, "sync")
+        except tk.TclError:
+            pass
+        res = t.count("1.0", "end", "ypixels")
+        if isinstance(res, tuple):
+            res = res[0]
+        _, top, _, bottom = self._area()
+        self._tip_h = max(self.px(40), min(int(res or 0) + 2 * int(str(t.cget("pady"))) + self.px(4),
+                                           int((bottom - top) * 0.8)))
+
+    def _place_tip(self, y_root: int):
+        self._tip_y = y_root
+        w, h = self.px(TIP_W), self._tip_h
+        panel_x, panel_w = self.panel.winfo_rootx(), self.panel.winfo_width()
+        left, top, right, bottom = self._area()
+        gap = self.px(6)
+        # 面板开在图标左边时，卡片放在面板左边；反之放在右边
+        x = panel_x - gap - w if self._pos[0] > panel_x else panel_x + panel_w + gap
+        if x < left or x + w > right:
+            x = max(left, min(x, right - w))
+        y = max(top, min(y_root - self.px(24), bottom - h))
+        self.tip.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+        if not self.tip.winfo_viewable():
+            self.tip.update_idletasks()  # 隐藏状态下先挪到新位置，免得在上次的位置闪一下
+            self.tip.deiconify()
+            self.tip.update_idletasks()
+            self.tip_hwnd = overlay.make_overlay_window(self.tip)
+
+    def _fit_panel(self):
+        """按内容调整面板高度：先按固定宽度排版，再量出文字实际占用的像素高度。"""
+        p, t = self.panel, self.txt
+        p.geometry(f"{self.px(PANEL_W)}x{self._panel_h}")
+        p.update_idletasks()
+        try:
+            t.tk.call(t._w, "sync")
+        except tk.TclError:
+            pass
+        res = t.count("1.0", "end", "ypixels")
+        if isinstance(res, tuple):
+            res = res[0]
+        text_h = int(res or 0) + 2 * int(str(t.cget("pady"))) + self.px(6)
+        head_h = self.head.winfo_reqheight() + self.px(10)
+        _, top, _, bottom = self._area()
+        self._panel_h = max(self.px(80), min(head_h + text_h, int((bottom - top) * MAX_PANEL_RATIO)))
+        self._place_panel()
+
+    def _on_text_configure(self, e):
+        if e.width != self._text_w:
+            self._text_w = e.width
+            if self.panel_open:
+                self.root.after_idle(self._fit_panel)
+
+    def _area(self) -> tuple[int, int, int, int]:
+        s = self.px(ICON)
+        cx, cy = self._pos[0] + s // 2, self._pos[1] + s // 2
+        return overlay.work_area(cx, cy) or (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+
+    def _place_panel(self):
+        s, w, h = self.px(ICON), self.px(PANEL_W), self._panel_h
+        ix, iy = self._pos
+        left, top, right, bottom = self._area()
+        gap = self.px(6)
+        # 图标在屏幕右半边时面板开在左侧，反之开在右侧
+        x = ix - gap - w if ix + s / 2 > (left + right) / 2 else ix + s + gap
+        x = max(left, min(x, right - w))
+        y = max(top, min(iy, bottom - h))
+        self.panel.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+
+    # ---------------------------------------------------------------- 交互
+    def toggle(self):
+        if self.panel_open:
+            self._hide_tip()
+            self.panel.withdraw()
+            self.panel_open = False
+        else:
+            self.panel_open = True
+            if self._visible():
+                self._show_panel()
+            if self._view is None:
+                self.refresh(force=True)
+            else:
+                self._render_panel()
+        self._save(expanded=self.panel_open)
+
+    def _show_panel(self):
+        self._place_panel()
+        self.panel.deiconify()
+        self.panel.update_idletasks()
+        self.panel_hwnd = overlay.make_overlay_window(self.panel)
+        overlay.set_click_through(self.panel_hwnd, self._click_through)
+
+    def _visible(self) -> bool:
+        return not (self._hidden_user or self._hidden_auto)
+
+    def _apply_visibility(self):
+        """按「快捷键隐藏」和「切出游戏自动隐藏」显示或隐藏圆标、面板和卡片。"""
+        if self._visible():
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self.icon_hwnd = overlay.make_overlay_window(self.root)
+            if self.panel_open:
+                self._show_panel()
+                self._render_panel()
+        else:
+            self._hide_tip()
+            self.panel.withdraw()
+            self.root.withdraw()
+
+    def set_click_through(self, on: bool, save: bool = True):
+        """面板鼠标穿透：点击和悬停都落到游戏上。圆标不受影响，点圆标或按快捷键恢复。"""
+        if on == self._click_through:
+            return
+        self._click_through = on
+        if on:
+            self._hide_tip()
+        overlay.set_click_through(self.panel_hwnd, on)
+        if save:
+            self._save(click_through=on)
+        self.refresh(force=True)  # 面板顶部的提示行跟着变
+
+    def _on_hotkey(self, name: str):
+        if name == "hide":
+            self._hidden_user = not self._hidden_user
+            self._apply_visibility()
+        elif name == "toggle":
+            if self._hidden_user:  # 隐藏状态下按「展开」：先显示出来并展开面板
+                self._hidden_user = False
+                if not self.panel_open:
+                    self.panel_open = True
+                    self._save(expanded=True)
+                self._apply_visibility()
+            else:
+                self.toggle()
+        elif name == "click_through":
+            self.set_click_through(not self._click_through)
+
+    def _poll_keys(self):
+        if self._stop:
+            return
+        for name in self.hk.take() if self.hk else ():
+            try:
+                self._on_hotkey(name)
+            except Exception as e:  # noqa: BLE001 - 快捷键出错不能让悬浮窗退出
+                self.log(f"处理快捷键出错：{e!r}")
+        self.root.after(60, self._poll_keys)
+
+    def _toggle_watch_at(self, event):
+        name = self._item_at(event.x, event.y)
+        fn = getattr(self.app, "toggle_watch", None)
+        if name and fn and fn(name) is not None:
+            self.refresh(force=True)
+
+    def _press(self, e):
+        self._drag = [e.x_root, e.y_root, self._pos[0], self._pos[1], False]
+
+    def _motion(self, e):
+        d = self._drag
+        if not d:
+            return
+        dx, dy = e.x_root - d[0], e.y_root - d[1]
+        if not d[4] and abs(dx) + abs(dy) < self.px(5):
+            return
+        d[4] = True
+        self._pos = (d[2] + dx, d[3] + dy)
+        self.root.geometry(f"+{self._pos[0]}+{self._pos[1]}")
+        self._hide_tip()
+        if self.panel_open:
+            self._place_panel()
+
+    def _release(self, e, click_toggles: bool):
+        d, self._drag = self._drag, None
+        if not d:
+            return
+        if d[4]:
+            self._save(x=self._pos[0], y=self._pos[1])
+        elif click_toggles:
+            if self._click_through and self.panel_open:
+                self.set_click_through(False)  # 穿透中点圆标：先恢复面板可以操作
+            else:
+                self.toggle()
+
+    def _details(self):
+        try:
+            self.open_details()
+        except Exception as e:  # noqa: BLE001
+            self.log(f"打开详情页失败：{e!r}")
+
+    def _quit(self):
+        self._stop = True
+
+    def request_stop(self):
+        """可从信号处理函数里调用；实际关闭在下一次定时刷新时执行。"""
+        self._stop = True
+
+    def _save(self, **kw):
+        update = getattr(self.app, "update_config", None)
+        if update and getattr(self.app, "cfg", None) is self.cfg:
+            update("floater", **kw)  # 和详情页的设置共用一把锁，避免互相覆盖
+            return
+        f = dict(self.cfg.get("floater") or {})
+        f.update(kw)
+        self.cfg["floater"] = f
+        try:
+            self.save_cfg(self.cfg)
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------------- 刷新
+    def refresh(self, force: bool = False):
+        adv = self.app.advice()
+        s = adv.setdefault("settings", {})
+        s["click_through"] = self._click_through
+        if self.hk:
+            s["hotkeys"] = self.hk.status
+        view = compose(adv)
+        if not force and view == self._view:
+            return
+        names = set(view["craft_names"]) | set(view.get("ready_names") or [])
+        new = self._prev_craft is not None and bool(names - self._prev_craft)
+        self._prev_craft = names
+        self._view = view
+        if new:
+            self._start_flash()
+        elif self._flash_left <= 0:
+            self._paint_icon(view)
+        if self.panel_open:
+            self._render_panel()
+
+    def _tick(self):
+        if self._stop:
+            if self.hk:
+                self.hk.close()
+            self.root.destroy()
+            return
+        now = time.time()
+        try:
+            f = self.cfg.get("floater") or {}
+            if bool(f.get("click_through")) != self._click_through:  # 详情页改了设置
+                self.set_click_through(bool(f.get("click_through")), save=False)
+            auto = False
+            if f.get("only_with_dota"):
+                running, front = overlay.dota_state()
+                auto = running and not front  # 没开游戏时照常显示
+            if auto != self._hidden_auto:
+                self._hidden_auto = auto
+                self._apply_visibility()
+            v = self.app.version
+            if v != self._seen or now - self._last_refresh >= 2:
+                self._seen, self._last_refresh = v, now
+                self.refresh()
+            if now - self._last_top >= 3 and self._visible():
+                self._last_top = now
+                overlay.keep_topmost(self.icon_hwnd)
+                if self.panel_open:
+                    overlay.keep_topmost(self.panel_hwnd)
+                if self._tip_item:
+                    overlay.keep_topmost(self.tip_hwnd)
+        except Exception as e:  # noqa: BLE001 - 刷新出错不能让图标消失
+            if not self._err_logged:
+                self._err_logged = True
+                self.log(f"悬浮图标刷新出错：{e!r}")
+        self.root.after(250, self._tick)
+
+    def run(self):
+        self.refresh(force=True)
+        if (self.cfg.get("floater") or {}).get("expanded"):
+            self.toggle()
+        self.root.after(250, self._tick)
+        self.root.after(60, self._poll_keys)
+        self.root.mainloop()

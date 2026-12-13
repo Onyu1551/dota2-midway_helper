@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>迷乱奇境助手</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="bar">
+    <span id="conn" class="dot" title="连接状态"></span>
+    <span id="hero" class="hero">等待游戏数据…</span>
+    <span id="gold" class="gold"></span>
+    <span class="spacer"></span>
+    <button id="btn-mode" type="button" title="切换实时 / 手动输入">手动</button>
+    <button id="btn-pin" type="button" title="窗口置顶（游戏需设为无边框窗口）">置顶</button>
+  </div>
+  <div id="notes"></div>
+</header>
+
+<section id="manual" class="card manual" hidden>
+  <h2>手动模式 <small>（GSI 用不了时，或想提前规划时使用）</small></h2>
+  <div class="body">
+    <div class="form-row">
+      <label>英雄 <select id="m-hero"><option value="">（不限英雄）</option></select></label>
+      <label>金钱 <input id="m-gold" type="number" min="0" step="50" placeholder="可留空"></label>
+    </div>
+    <div class="form-row">
+      <input id="m-search" list="m-items" placeholder="输入物品名（中文/英文），回车添加" autocomplete="off">
+      <datalist id="m-items"></datalist>
+      <button id="m-copy" type="button" title="把实时数据里的英雄和物品复制过来">复制实时数据</button>
+      <button id="m-clear" type="button">清空</button>
+    </div>
+    <div id="m-list" class="chips"></div>
+  </div>
+</section>
+
+<main>
+  <section class="card star" id="sec-watch"><h2>关注</h2><div class="body"></div></section>
+  <section class="card ok" id="sec-craft"><h2>现在就能合成 <small>（在商店的「可从物品栏合成」里点一下）</small></h2><div class="body"></div></section>
+  <section class="card ok" id="sec-ready"><h2>配件已齐，等商店刷出 <small>（古董不能从物品栏合成）</small></h2><div class="body"></div></section>
+  <section class="card warn" id="sec-near"><h2>差一点就能合成</h2><div class="body"></div></section>
+  <section class="card info" id="sec-shop"><h2>商店里看到就买</h2><div class="body"></div></section>
+  <section class="card aug" id="sec-aug"><h2>强化建议</h2><div class="body"></div></section>
+  <section class="card" id="sec-inv"><h2>当前物品</h2><div class="body"></div></section>
+  <section class="card" id="sec-pool"><h2>本英雄商店池</h2><div class="body"></div></section>
+  <section class="card" id="sec-limited"><h2>限时特惠</h2><div class="body"></div></section>
+  <section class="card" id="sec-souv"><h2>纪念品</h2><div class="body"></div></section>
+  <section class="card ach-card" id="sec-ach"><h2>成就 <small id="ach-count"></small></h2><div class="body"></div></section>
+  <section class="card" id="sec-settings"><h2>悬浮窗设置</h2><div class="body"></div></section>
+</main>
+
+<footer id="foot"></footer>
+<div id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

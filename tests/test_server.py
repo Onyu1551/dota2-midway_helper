@@ -1,0 +1,287 @@
+"""端到端：启动真实 HTTP 服务，模拟 Dota 2 推送 GSI，检查接口与 SSE 推送。"""
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
+
+from midway import achievements as ach
+from midway import advisor, paths, server
+from midway.progress import Progress
+from midway.watchlist import Watchlist
+from tests.test_advisor import GAMEDATA, TUJIAN, game_rules_data
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "gsi_sample.json")
+
+
+def post(url, obj):
+    req = urllib.request.Request(url, data=json.dumps(obj).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.status, json.loads(r.read().decode("utf-8"))
+
+
+def get(url):
+    with urllib.request.urlopen(url, timeout=5) as r:
+        return r.status, r.read()
+
+
+class ServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()  # 测试时的 last_gsi.json 写到临时目录，不污染 logs/
+        cls._log_patch = mock.patch.object(paths, "LOG_DIR", cls._tmp.name)
+        cls._log_patch.start()
+        cat = advisor.Catalog(GAMEDATA, TUJIAN)
+        prog = Progress(os.path.join(cls._tmp.name, "progress.json"), {
+            "list": [{"id": ach.ANTIQUE_ONE, "cn": "打造一件古董"},
+                     {"id": ach.ANTIQUE_ALL, "cn": "打造2件不同的古董", "target": 2}],
+            "antiques": ["item_d", "item_apex"],
+        }, GAMEDATA["items"], log=lambda *a: None)
+        cls.app = server.App(cat, "TEST_TOKEN", meta={"client_version": "test"}, log=lambda *a: None, progress=prog)
+        cls.httpd, cls.stop = server.serve(cls.app, "127.0.0.1", 0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop.set()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls._log_patch.stop()
+        cls._tmp.cleanup()
+
+    def payload(self, **items):
+        with open(FIXTURE, encoding="utf-8") as f:
+            p = json.load(f)
+        p["hero"]["name"] = "npc_dota_hero_x"
+        p["items"] = {k: {"name": v} for k, v in items.items()}
+        return p
+
+    def test_01_no_data_note(self):
+        _, body = get(self.base + "/api/advice")
+        adv = json.loads(body)
+        self.assertEqual(adv["status"]["mode"], "gsi")
+        self.assertTrue(any("还没收到游戏数据" in n for n in adv["status"]["notes"]))
+
+    def test_02_bad_token_rejected(self):
+        p = self.payload(slot0="item_a")
+        p["auth"]["token"] = "wrong"
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            post(self.base + "/gsi", p)
+        self.assertEqual(cm.exception.code, 403)
+
+    def test_03_gsi_to_advice(self):
+        status, body = post(self.base + "/gsi", self.payload(slot0="item_a", slot1="item_b", stash0="item_e"))
+        self.assertEqual((status, body), (200, {"ok": True}))
+        _, raw = get(self.base + "/api/advice")
+        adv = json.loads(raw)
+        self.assertTrue(adv["status"]["connected"])
+        self.assertEqual(adv["hero"]["cn"], "测试英雄")
+        self.assertEqual(adv["gold"], 2350)
+        craft = {e["name"]: e for e in adv["craftable"]}
+        self.assertIn("item_d", craft)
+        self.assertTrue(craft["item_d"]["in_pool"])
+
+    def test_04_manual_mode(self):
+        status, body = post(self.base + "/api/manual",
+                            {"enabled": True, "hero": "hero_x", "gold": 0, "items": ["item_bracer", "item_bracer", "bogus"]})
+        self.assertEqual(body["unknown"], ["bogus"])
+        adv = json.loads(get(self.base + "/api/advice")[1])
+        self.assertEqual(adv["status"]["mode"], "manual")
+        self.assertIn("item_vambrace", [e["name"] for e in adv["craftable"]])
+        post(self.base + "/api/manual", {"enabled": False})
+        adv = json.loads(get(self.base + "/api/advice")[1])
+        self.assertEqual(adv["status"]["mode"], "gsi")
+
+    def test_05_sse_first_event(self):
+        with urllib.request.urlopen(self.base + "/api/events", timeout=5) as r:
+            self.assertIn("text/event-stream", r.headers["Content-Type"])
+            lines = []
+            while True:
+                line = r.readline().decode("utf-8").rstrip("\n")
+                if not line:
+                    break
+                lines.append(line)
+        self.assertEqual(lines[0], "event: advice")
+        adv = json.loads(lines[1][len("data: "):])
+        self.assertIn("craftable", adv)
+
+    def test_06_static_and_traversal(self):
+        status, body = get(self.base + "/")
+        self.assertEqual(status, 200)
+        self.assertIn("迷乱奇境助手", body.decode("utf-8"))
+        self.assertEqual(get(self.base + "/static/app.js")[0], 200)
+        for bad in ("/static/../run.py", "/static/..%2frun.py", "/static/"):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                get(self.base + bad)
+            self.assertIn(cm.exception.code, (400, 404))
+
+    def test_09_version_and_diagnostic_logs(self):
+        v0 = self.app.version
+        post(self.base + "/gsi", self.payload(slot0="item_a"))
+        self.assertGreater(self.app.version, v0)
+        v1 = self.app.version
+        post(self.base + "/api/manual", {"enabled": False})
+        self.assertGreater(self.app.version, v1)
+        log_dir = paths.LOG_DIR
+        with open(os.path.join(log_dir, "gsi_events.log"), encoding="utf-8") as f:
+            events = f.read()
+        self.assertIn("英雄=npc_dota_hero_x", events)
+        self.assertIn("自定义模式=dark_carnival", events)
+        with open(os.path.join(log_dir, "last_gsi_ingame.json"), encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertNotIn("auth", saved)  # 令牌不写进日志
+        self.assertEqual(saved["hero"]["name"], "npc_dota_hero_x")
+
+    def test_10_fullscreen_note(self):
+        self.app.display_mode = "fullscreen"
+        try:
+            adv = json.loads(get(self.base + "/api/advice")[1])
+            self.assertTrue(any("无边框窗口" in n for n in adv["status"]["notes"]))
+        finally:
+            self.app.display_mode = None
+
+    def test_11_progress_endpoint_and_flags(self):
+        post(self.base + "/gsi", self.payload(slot0="item_a", slot1="item_b", stash0="item_e"))
+        adv = json.loads(get(self.base + "/api/advice")[1])
+        self.assertEqual(adv["progress"]["account"], "1")
+        d = next(e for e in adv["craftable"] if e["name"] == "item_d")
+        self.assertTrue(d["ach_new"])
+        self.assertFalse(next(e for e in adv["craftable"] if e["name"] == "item_c")["ach_new"])
+        _, body = post(self.base + "/api/progress", {"type": "antique", "id": "item_d", "value": True})
+        self.assertTrue(body["ok"])
+        adv = json.loads(get(self.base + "/api/advice")[1])
+        self.assertFalse(next(e for e in adv["craftable"] if e["name"] == "item_d")["ach_new"])
+        self.assertEqual(adv["progress"]["antiques"]["count"], 1)
+        self.assertTrue(next(r for r in adv["progress"]["achievements"] if r["id"] == ach.ANTIQUE_ONE)["done"])
+        self.assertFalse(post(self.base + "/api/progress", {"type": "achievement", "id": "nope", "value": True})[1]["ok"])
+
+    def test_12_api_requires_json_and_local_host(self):
+        req = urllib.request.Request(self.base + "/api/progress", method="POST",
+                                     data=b'{"type":"antique","id":"item_apex","value":true}',
+                                     headers={"Content-Type": "text/plain"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(cm.exception.code, 415)
+        req = urllib.request.Request(self.base + "/api/advice", headers={"Host": "evil.example.com"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(cm.exception.code, 403)
+        self.assertNotIn("auth", json.loads(get(self.base + "/api/raw")[1]))
+
+    def test_13_icons_endpoint(self):
+        class StubIcons:
+            def png(self, name, height=0):
+                return b"\x89PNG-fake" if name == "item_a" else None
+
+        self.app.icons = StubIcons()
+        try:
+            with urllib.request.urlopen(self.base + "/icons/item_a.png", timeout=5) as r:
+                self.assertEqual(r.headers["Content-Type"], "image/png")
+                self.assertIn("max-age", r.headers["Cache-Control"])
+                self.assertEqual(r.read(), b"\x89PNG-fake")
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                get(self.base + "/icons/item_b.png")
+            self.assertEqual(cm.exception.code, 404)
+        finally:
+            self.app.icons = None
+
+    def test_08_second_instance_cannot_bind_same_port(self):
+        with self.assertRaises(OSError):
+            server.serve(self.app, "127.0.0.1", self.httpd.server_address[1])
+
+    def test_07_catalog(self):
+        cat = json.loads(get(self.base + "/api/catalog")[1])
+        self.assertEqual(cat["heroes"][0]["id"], "hero_x")
+        self.assertIn("item_apex", [i["name"] for i in cat["items"]])
+
+
+class WatchSettingsServerTest(unittest.TestCase):
+    """关注列表、悬浮窗设置接口，以及按游戏规则（古董要等商店刷出）给出的建议。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._log_patch = mock.patch.object(paths, "LOG_DIR", cls._tmp.name)
+        cls._log_patch.start()
+        data = game_rules_data()
+        data["items"]["item_relic_a"]["stats"] = {"lines": [], "abilities": [{"title": "", "text": "说明"}], "notes": []}
+        prog = Progress(os.path.join(cls._tmp.name, "progress.json"),
+                        {"list": [{"id": ach.ANTIQUE_ONE, "cn": "打造一件古董"}], "antiques": ["item_d"]},
+                        data["items"], log=lambda *a: None)
+        cls.saved = []
+        cls.cfg = {"token": "T", "floater": {"x": 1}}
+        cls.app = server.App(advisor.Catalog(data, TUJIAN), "T", log=lambda *a: None, progress=prog,
+                             watchlist=Watchlist(os.path.join(cls._tmp.name, "watch.json")),
+                             cfg=cls.cfg, save_cfg=lambda c: cls.saved.append(json.loads(json.dumps(c))))
+        cls.httpd, cls.stop = server.serve(cls.app, "127.0.0.1", 0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop.set()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls._log_patch.stop()
+        cls._tmp.cleanup()
+
+    def advice(self):
+        return json.loads(get(self.base + "/api/advice")[1])
+
+    def test_watch_endpoint(self):
+        post(self.base + "/api/manual", {"enabled": True, "hero": "hero_x", "items": ["item_a"]})
+        try:
+            _, body = post(self.base + "/api/watch", {"hero": "hero_x", "item": "item_vambrace", "value": True})
+            self.assertEqual(body, {"ok": True, "watch": ["item_vambrace"]})
+            adv = self.advice()
+            self.assertEqual([e["name"] for e in adv["watch"]], ["item_vambrace"])
+            self.assertEqual(adv["shopping"][0]["name"], "item_bracer")
+            self.assertFalse(post(self.base + "/api/watch", {"hero": "hero_x", "item": "item_nope", "value": True})[1]["ok"])
+            self.assertFalse(post(self.base + "/api/watch", {"item": "item_d", "value": True})[1]["ok"])
+            # 悬浮面板右键：切换当前英雄的关注
+            self.assertFalse(self.app.toggle_watch("item_vambrace"))
+            self.assertTrue(self.app.toggle_watch("item_d"))
+            self.assertEqual([e["name"] for e in self.advice()["watch"]], ["item_d"])
+            self.app.toggle_watch("item_d")
+        finally:
+            post(self.base + "/api/manual", {"enabled": False})
+
+    def test_settings_endpoint(self):
+        _, body = post(self.base + "/api/settings", {"only_with_dota": True})
+        self.assertEqual(body["settings"], {"only_with_dota": True, "click_through": False})
+        self.assertEqual(self.cfg["floater"], {"x": 1, "only_with_dota": True})  # 其他字段保留
+        self.assertTrue(self.saved[-1]["floater"]["only_with_dota"])
+        self.assertTrue(self.advice()["settings"]["only_with_dota"])
+        self.assertFalse(post(self.base + "/api/settings", {"other": 1})[1]["ok"])
+        post(self.base + "/api/settings", {"only_with_dota": False})
+
+    def test_ready_antique_and_achievement_flag(self):
+        with open(FIXTURE, encoding="utf-8") as f:
+            p = json.load(f)
+        p["auth"]["token"] = "T"
+        p["hero"]["name"] = "npc_dota_hero_x"
+        p["items"] = {"slot0": {"name": "item_c"}, "slot1": {"name": "item_e"}}
+        post(self.base + "/gsi", p)
+        adv = self.advice()
+        d = next(e for e in adv["ready"] if e["name"] == "item_d")
+        self.assertTrue(d["ach_new"])
+        self.assertNotIn("item_d", [e["name"] for e in adv["craftable"]])
+        self.assertEqual(adv["pool_source"], "game")
+
+    def test_catalog_has_souvenirs_and_shop(self):
+        cat = json.loads(get(self.base + "/api/catalog")[1])
+        relic = next(i for i in cat["items"] if i["name"] == "item_relic_a")
+        self.assertEqual(relic["kind"], "souvenir")
+        self.assertNotIn("item_relic_b", [i["name"] for i in cat["items"]])  # 没有说明的不列
+        self.assertTrue(next(i for i in cat["items"] if i["name"] == "item_d")["shop_only"])
+        self.assertEqual(cat["shop"]["limited"]["discount_pct"], 20)
+        self.assertIn("hero_y", [h["id"] for h in cat["heroes"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

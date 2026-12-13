@@ -1,0 +1,581 @@
+'use strict';
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = n => (n == null ? '?' : Number(n).toLocaleString('zh-CN'));
+const LOC_NAMES = { inventory: '物品栏', backpack: '背包', stash: '储藏处', neutral: '中立/纪念品', teleport: '传送' };
+
+let catalog = null;      // /api/catalog
+let last = null;         // 最近一次建议
+let lastGsi = null;      // 最近一次「实时模式」下的建议（手动模式复制用）
+let receivedAt = 0;
+let pinned = false;
+let manual = { enabled: false, hero: '', gold: null, items: [] };
+let manualSynced = false;
+const displayToName = new Map();
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.hidden = true; }, 2200);
+}
+
+// ---------- 折叠 ----------
+document.querySelectorAll('.card h2').forEach(h => {
+  const card = h.parentElement, key = 'collapse:' + card.id;
+  if (localStorage.getItem(key) === '1') card.classList.add('collapsed');
+  h.addEventListener('click', () => {
+    card.classList.toggle('collapsed');
+    localStorage.setItem(key, card.classList.contains('collapsed') ? '1' : '0');
+  });
+});
+
+// ---------- 小部件 ----------
+const ACH_BADGE = '<span class="badge ach" title="还没打造过，做出来「打造古董」成就 +1">成就+1</span>';
+
+function badges(e) {
+  let s = '';
+  if (e.kind === 'antique') s += '<span class="badge antique">古董</span>';
+  if (e.ach_new) s += ACH_BADGE;
+  if (e.in_pool) s += '<span class="badge pool">本英雄池</span>';
+  else if (e.leads_to && e.leads_to.length) s += `<span class="badge pool">可升级为 ${e.leads_to.map(t => esc(t.cn)).join('、')}</span>`;
+  else if (last && last.hero && last.hero.known_pool && e.kind === 'antique') s += '<span class="badge other">不在本英雄池</span>';
+  return s;
+}
+const chip = (text, cls = '', title = '') => `<span class="chip ${cls}"${title ? ` title="${esc(title)}"` : ''}>${esc(text)}</span>`;
+function affordText(ok, cost) {
+  if (ok == null) return '';
+  if (ok) return '<span class="yes">金钱够</span>';
+  return `<span class="no">还差 ${fmt(cost - (last && last.gold || 0))}</span>`;
+}
+const progressBar = p => `<span class="progress"><i style="width:${Math.round(p * 100)}%"></i></span><span class="pct">${Math.round(p * 100)}%</span>`;
+
+// ---------- 物品图标、数值、悬停卡片 ----------
+const itemInfo = new Map();  // 物品名 → 目录里的信息（图标、数值、配方）
+const ICO = (name, cls = 'ico') => (itemInfo.get(name) || {}).icon
+  ? `<img class="${cls}" src="/icons/${encodeURIComponent(name)}.png" alt="" loading="lazy" onerror="this.remove()">` : '';
+const itemName = (name, cn) => `<span class="it" data-item="${esc(name)}">${ICO(name)}${esc(cn)}</span>`;
+// note：悬停卡片底部额外显示的一行说明（比如这件物品可以用来合成什么）
+const itemChip = (name, text, cls = '', note = '') =>
+  `<span class="chip ${cls}" data-item="${esc(name)}"${note ? ` data-note="${esc(note)}"` : ''}>${ICO(name, 'ico-s')}${esc(text)}</span>`;
+const nameOf = n => (itemInfo.get(n) || {}).cn || n;
+const usedChips = e => e.used.map(u => itemChip(u.name, u.count > 1 ? `${u.cn} ×${u.count}` : u.cn, 'have')).join('');
+// 同一个缺件合并成「×2」，价格写合计
+const missChips = e => (e.missing_groups || e.missing.map(m => Object.assign({ count: 1 }, m))).map(g =>
+  itemChip(g.name, `${g.cn}${g.count > 1 ? ' ×' + g.count : ''} ${fmt(g.cost * g.count)}`, 'buy')).join('');
+// 商店刷新权重（来自游戏文件）：只用来解释为什么，组合方式由服务器决定
+const weight = key => (last && last.shop_weights || {})[key];
+const weightNote = key => weight(key) != null ? `（游戏规则：权重 ×${weight(key)}）` : '';
+const unlikelyText = e => e.unlikely
+  ? `<div class="warn-text">钱不够买它的任何一个缺件（最便宜的 ${fmt(e.min_missing)} 金），商店会很少刷出它${weightNote('not_affordable')}</div>` : '';
+const offerNote = e => (e.offer_steps || []).length > 1
+  ? `<span class="dim">（要先刷出 ${e.offer_steps.slice(0, -1).map(s => esc(s.cn)).join('、')}）</span>` : '';
+// 关注按钮：只有知道英雄时才显示（关注按英雄分开存）
+const starBtn = (name, on) => (last && last.hero)
+  ? `<button type="button" class="star${on ? ' on' : ''}" data-watch="${esc(name)}" data-on="${on ? 1 : 0}" title="${on ? '取消关注' : '加关注：悬浮面板会优先列出它还缺什么'}">${on ? '★' : '☆'}</button>` : '';
+const richText = s => esc(s).replace(/\u27e6/g, '<b class="val">').replace(/\u27e7/g, '</b>').replace(/\n/g, '<br>');
+
+// 合成目标的数值一行显示：+20 力量 · +25% 减速抗性 …，主动/被动技能只列标题（悬停看详情）
+function statLine(name) {
+  const st = (itemInfo.get(name) || {}).stats;
+  if (!st) return '';
+  const parts = (st.lines || []).map(l => `<span class="stat"><b>${esc(l.sign + l.value)}</b> ${esc(l.label)}</span>`);
+  const abs = (st.abilities || []).filter(a => a.title).map(a => `<span class="ab-tag">${esc(a.title)}</span>`);
+  return parts.length || abs.length ? `<div class="stats" data-item="${esc(name)}">${parts.join('')}${abs.join('')}</div>` : '';
+}
+
+function itemCard(name) {
+  const it = itemInfo.get(name);
+  if (!it) return '';
+  const st = it.stats || {};
+  let h = `<div class="tip-head">${it.icon ? `<img class="tip-ico" src="/icons/${encodeURIComponent(name)}.png" alt="">` : ''}
+    <div><div class="tip-name">${esc(it.cn)}</div><div class="tip-sub">${it.kind === 'antique' ? '古董 · ' : ''}${it.cost ? fmt(it.cost) + ' 金' : ''}</div></div></div>`;
+  if (st.lines && st.lines.length) h += `<div class="tip-lines">${st.lines.map(l => `<div><b>${esc(l.sign + l.value)}</b> ${esc(l.label)}</div>`).join('')}</div>`;
+  for (const a of st.abilities || []) {
+    h += `<div class="tip-ab">${a.title ? `<div class="tip-ab-title">${esc(a.title)}</div>` : ''}<div>${richText(a.text)}</div></div>`;
+  }
+  const cd = [st.cooldown && `冷却 ${st.cooldown} 秒`, st.manacost && `魔法消耗 ${st.manacost}`].filter(Boolean);
+  if (cd.length) h += `<div class="tip-cd">${esc(cd.join(' · '))}</div>`;
+  if (st.notes && st.notes.length) h += `<div class="tip-notes">${st.notes.map(n => `<div>${richText(n)}</div>`).join('')}</div>`;
+  if (it.recipes && it.recipes.length) {
+    const route = r => r.parts.map(p => `${ICO(p, 'ico-s')}${esc(nameOf(p))}`).join(' + ') + (r.scroll ? ` + 卷轴 ${fmt(r.scroll)}` : '');
+    h += '<div class="tip-recipe">' + (it.recipes.length === 1 ? '合成：' + route(it.recipes[0])
+      : `合成（${it.recipes.length} 种配方任选一种）：` + it.recipes.map(r => '<br>· ' + route(r)).join('')) + '</div>';
+    if (it.shop_only) h += '<div class="tip-ctx">不能从物品栏合成，配件齐了也要等商店刷出它</div>';
+  }
+  return h;
+}
+
+const tipEl = document.createElement('div');
+tipEl.id = 'tip';
+tipEl.hidden = true;
+document.body.appendChild(tipEl);
+let tipFor = null;
+
+function placeTip(x, y) {
+  const pad = 12, w = tipEl.offsetWidth, h = tipEl.offsetHeight;
+  let left = x + pad, top = y + pad;
+  if (left + w > window.innerWidth - 4) left = Math.max(4, x - w - pad);
+  if (top + h > window.innerHeight - 4) top = Math.max(4, window.innerHeight - h - 4);
+  tipEl.style.left = left + 'px';
+  tipEl.style.top = top + 'px';
+}
+function showTip(el, x, y) {
+  const name = el.dataset.item, note = el.dataset.note || '';
+  if (!itemInfo.has(name)) return;
+  const key = name + '|' + note;
+  if (tipFor !== key) {
+    tipEl.innerHTML = itemCard(name) + (note ? `<div class="tip-ctx">${esc(note)}</div>` : '');
+    tipFor = key;
+  }
+  tipEl.hidden = false;
+  placeTip(x, y);
+}
+function hideTip() { tipEl.hidden = true; tipFor = null; }
+document.addEventListener('mouseover', ev => {
+  const el = ev.target.closest && ev.target.closest('[data-item]');
+  if (el) showTip(el, ev.clientX, ev.clientY); else hideTip();
+});
+document.addEventListener('mousemove', ev => { if (!tipEl.hidden) placeTip(ev.clientX, ev.clientY); });
+document.addEventListener('scroll', hideTip, { passive: true });
+
+function stepsList(e) {
+  if (!e.steps || e.steps.length < 2) return '';
+  return '<ol class="steps">' + e.steps.map(s =>
+    `<li>合成 ${itemName(s.name, s.cn)}${s.scroll ? `（卷轴 ${fmt(s.scroll)}）` : ''}：${s.parts.map(p => itemName(p.name, p.cn) + (p.action === 'buy' ? '[买]' : '')).join(' + ')}</li>`
+  ).join('') + '</ol>';
+}
+
+// ---------- 各区块 ----------
+function renderWatch(adv) {
+  if (!adv.hero) return '<div class="empty">进入游戏（或在手动模式里选英雄）后，可以给本英雄的装备加关注。</div>';
+  const list = adv.watch || [];
+  if (!list.length) {
+    return '<div class="empty">点物品旁边的 ☆ 加关注（下面的合成列表和本英雄商店池里都有），游戏里右键悬浮面板上的物品名也可以。'
+      + '关注的物品不管进度多少都会单独列出缺件，购物清单也先考虑它们。</div>';
+  }
+  return list.map(e => {
+    let body;
+    if (e.owned) body = '<div class="sub"><span class="yes">已拥有</span></div>';
+    else if (e.state === 'craftable') {
+      body = `<div class="sub"><span class="yes">配件齐了，可以从物品栏合成</span>${e.scroll_total ? `，卷轴 <span class="price">${fmt(e.scroll_total)}</span> 金 ${affordText(e.affordable, e.remaining)}` : ''}</div>`;
+    } else if (e.state === 'ready') {
+      body = `<div class="sub"><span class="yes">配件齐了，等商店刷出它</span>${offerNote(e)}${e.scroll_total ? `，打造时付卷轴 <span class="price">${fmt(e.scroll_total)}</span> 金` : ''}</div>`;
+    } else {
+      body = (e.used && e.used.length ? `<div class="sub">已有 ${usedChips(e)}</div>` : '')
+        + `<div class="sub">还缺 ${missChips(e)} 合计还需 <span class="price">${fmt(e.remaining)}</span> 金 ${affordText(e.affordable, e.remaining)}</div>${unlikelyText(e)}`;
+    }
+    return `<div class="entry"><div class="title">${starBtn(e.name, true)}<span class="name">${itemName(e.name, e.cn)}</span>${badges(e)}${e.owned ? '' : progressBar(e.progress || 0)}</div>
+      ${statLine(e.name)}${body}${e.owned ? '' : stepsList(e)}</div>`;
+  }).join('');
+}
+
+function splitRelevant(list, one, otherTitle) {
+  const main = list.filter(e => e.relevant || e.in_pool);
+  const other = list.filter(e => !(e.relevant || e.in_pool));
+  let html = main.map(one).join('');
+  if (other.length) html += `<details><summary>${otherTitle}（${other.length}）</summary>${other.map(one).join('')}</details>`;
+  return html;
+}
+
+function renderCraft(list) {
+  const one = e => `<div class="entry">
+      <div class="title">${starBtn(e.name, e.watched)}<span class="name">${itemName(e.name, e.cn)}</span>${badges(e)}<span class="price">${fmt(e.price)}</span></div>
+      ${statLine(e.name)}
+      <div class="sub">用 ${usedChips(e)} ${e.scroll_total ? `＋ 卷轴 <span class="price">${fmt(e.scroll_total)}</span> 金 ${affordText(e.affordable, e.remaining)}` : '<span class="yes">无需卷轴，直接合成</span>'}</div>
+      ${stepsList(e)}
+    </div>`;
+  return splitRelevant(list, one, '其他也能合成的物品') || '<div class="empty">暂时没有组件齐全、能从物品栏合成的配方。</div>';
+}
+
+function renderReady(list) {
+  const one = e => `<div class="entry">
+      <div class="title">${starBtn(e.name, e.watched)}<span class="name">${itemName(e.name, e.cn)}</span>${badges(e)}<span class="price">${fmt(e.price)}</span></div>
+      ${statLine(e.name)}
+      <div class="sub">用 ${usedChips(e)}${e.scroll_total ? ` ＋ 卷轴 <span class="price">${fmt(e.scroll_total)}</span> 金 ${affordText(e.affordable, e.remaining)}` : ''} ${offerNote(e)}</div>
+      ${stepsList(e)}
+    </div>`;
+  const html = splitRelevant(list, one, '其他配件已齐的古董');
+  if (!html) return '<div class="empty">还没有配件齐全的古董。</div>';
+  const w = weight('antique_completable');
+  return (w != null ? `<div class="sub dim">商店刷出来就能打造。游戏规则里，配件齐了的古董刷出权重 ×${w}。</div>` : '') + html;
+}
+
+function renderNear(list) {
+  if (!list.length) return '<div class="empty">身上的物品还没有凑出明显的合成路线。</div>';
+  return list.map(e => `<div class="entry">
+      <div class="title">${starBtn(e.name, e.watched)}<span class="name">${itemName(e.name, e.cn)}</span>${badges(e)}${progressBar(e.progress)}</div>
+      ${statLine(e.name)}
+      <div class="sub">已有 ${usedChips(e)}</div>
+      <div class="sub">还缺 ${missChips(e)} 合计还需 <span class="price">${fmt(e.remaining)}</span> 金 ${affordText(e.affordable, e.remaining)}</div>
+      ${unlikelyText(e)}${stepsList(e)}
+    </div>`).join('');
+}
+
+function renderShop(list) {
+  if (!list.length) return '<div class="empty">先买到某条路线的第一个组件（或者给装备加关注）后，这里会列出下一步该找的东西。</div>';
+  const up = weight('upgrade');
+  const head = up != null ? `<div class="sub dim">游戏规则里，用得上你已有配件的装备刷出权重 ×${up}（古董按 ${Math.round((weight('antique_upgrade_effect') ?? 1) * 100)}% 生效），所以先集中买同一件古董的配件。</div>` : '';
+  return head + list.map(s => {
+    const done = new Set(s.completes.map(t => t.name));
+    const others = s.targets.filter(t => !done.has(t.name));
+    const fin = t => `<b>${itemName(t.name, t.cn)}</b>${!t.shop_only && t.scroll ? `（另需卷轴 ${fmt(t.scroll)} 金）` : ''}${t.ach_new ? ACH_BADGE : ''}`;
+    const now = s.completes.filter(t => !t.shop_only), offer = s.completes.filter(t => t.shop_only);
+    const parts = [];
+    if (now.length) parts.push('买到就能合成 ' + now.map(fin).join('、'));
+    if (offer.length) parts.push('买到后 ' + offer.map(fin).join('、') + ' 的配件就齐了，等商店刷出');
+    if (others.length) parts.push('推进 ' + others.map(t => (t.watched ? '★' : '') + itemName(t.name, t.cn)).join('、'));
+    const goal = parts.join('；');
+    return `<div class="entry"><div class="title"><span class="name">${itemName(s.name, s.cn)}${s.count > 1 ? ` ×${s.count}` : ''}</span><span class="price">${fmt(s.cost)}</span>${affordText(s.affordable, s.cost)}</div>
+      <div class="sub">${goal}</div></div>`;
+  }).join('');
+}
+
+// 0 表示该稀有度没有这项加成，和图鉴一样显示为「—」
+function tierText(t) { return t.map(x => (x === '' || x == null || /^0(%|\.0+%?)?$/.test(String(x)) ? '—' : x)).join(' / '); }
+
+function renderAug(adv) {
+  const a = adv.augments || {};
+  let html = '';
+  if (a.owned && a.owned.length) {
+    html += `<div class="sub">身上未镶嵌的强化：</div><div class="chips">${a.owned.map(o => chip(o.cn, 'have')).join('')}</div>`;
+  }
+  if (!adv.hero) {
+    html += '<div class="empty">进入游戏（或在手动模式选英雄）后显示本英雄的技能强化。</div>';
+  } else if (!a.abilities || !a.abilities.length) {
+    html += '<div class="empty">图鉴里没有这个英雄的技能强化数据。</div>';
+  } else {
+    html += a.focus && a.focus.length
+      ? `<div class="aug-focus">你加点最多的是 <b>${a.focus.map(esc).join('、')}</b>，商店和奖励里优先拿这些技能的强化。</div>`
+      : '<div class="aug-focus">学了技能后会按技能等级排序，等级越高的技能越值得强化。</div>';
+    html += `<div class="tiers-legend">数值依次为 ${esc((a.tiers || []).join(' / '))}</div>`;
+    html += a.abilities.map(g => `<div class="ab">
+        <div class="ab-head">${esc(g.cn)}${g.level != null ? `<span class="lv">Lv${g.level}</span>` : ''}${g.ultimate ? ' <span class="badge">大招</span>' : ''}${g.innate ? ' <span class="badge">先天</span>' : ''}</div>
+        ${g.augments.map(au => au.rows.map(r => `<div class="aug-row"><span class="label">${esc(r.label)}</span><span>${esc(tierText(r.tiers))}</span></div>`).join('')).join('<div style="height:3px"></div>')}
+      </div>`).join('');
+  }
+  if (a.generic && a.generic.length) {
+    html += `<details><summary>物品强化（任何英雄通用）</summary>${a.generic.map(g => `<div class="entry">
+        <div class="title"><span class="name">${esc(g.cn)}</span></div>
+        <div class="sub">${esc(g.desc)}</div>
+        ${g.rows.map(r => `<div class="aug-row"><span class="label">${esc(r.label)}</span><span>${esc(tierText(r.tiers))}</span></div>`).join('')}
+      </div>`).join('')}</details>`;
+  }
+  return html;
+}
+
+function renderInv(inv) {
+  if (!inv.length) return '<div class="empty">没有物品数据。</div>';
+  const groups = {};
+  inv.forEach(it => { (groups[it.loc] = groups[it.loc] || []).push(it); });
+  return Object.keys(LOC_NAMES).filter(k => groups[k]).map(k => `<div class="sub">${LOC_NAMES[k]}</div>
+    <div class="chips">${groups[k].map(it => itemChip(it.name, it.cn, it.kind === 'antique' ? 'antique' : '',
+      it.into && it.into.length ? '可用来合成：' + it.into.map(t => t.cn).join('、') : '')).join('')}</div>`).join('');
+}
+
+function renderPool(adv) {
+  if (!adv.hero) return '<div class="empty">识别到英雄后显示该英雄能刷出的古董和成品装备。</div>';
+  if (!adv.hero.known_pool) return '<div class="empty">没有这个英雄的商店池数据。</div>';
+  let html = `<div class="sub dim">数据来自${adv.pool_source === 'game' ? '本机游戏文件' : '迷乱奇境图鉴'}。点 ☆ 加关注。</div>`;
+  if (adv.pool_owned && adv.pool_owned.length) {
+    html += `<div class="sub">已拥有（不再推荐）：<span class="yes">${adv.pool_owned.map(p => esc(p.cn)).join('、')}</span></div>`;
+  }
+  html += '<div class="sub">古董（关注的在前，其余按进度排序）</div>';
+  html += adv.pool_antiques.map(p => `<div class="entry"><div class="title">${starBtn(p.name, p.watched)}<span class="name">${itemName(p.name, p.cn)}</span>
+      ${p.ach_new ? ACH_BADGE : ''}<span class="price">${fmt(p.price)}</span>${progressBar(p.progress)}</div></div>`).join('');
+  if (adv.pool_items.length) {
+    html += `<div class="sub" style="margin-top:6px">成品装备</div><div class="chips">${adv.pool_items.map(p =>
+      `<span class="chip-wrap">${starBtn(p.name, p.watched)}${itemChip(p.name, `${p.cn} ${fmt(p.price)}`, p.owned ? 'have' : '')}</span>`).join('')}</div>`;
+  }
+  return html;
+}
+
+const SLOT_NAMES = { item: '装备', shard: '阿哈利姆魔晶', souvenir: '纪念品', augmentupgrader: '强化升级', augmentcleanser: '强化清除' };
+
+function renderLimited(adv) {
+  const L = adv.limited || {};
+  const items = L.items || [];
+  if (!items.length) return '<div class="empty">没读到游戏里的限时特惠数据。</div>';
+  const sw = L.slot_weights || {};
+  const total = Object.values(sw).reduce((a, b) => a + b, 0);
+  const rules = [`全英雄共用一个池，固定便宜 ${L.discount_pct ?? '?'}%，不能固定。`];
+  if (total) rules.push('特惠栏刷出的类型：' + Object.entries(sw).sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${SLOT_NAMES[k] || k} ${Math.round(v / total * 100)}%`).join('、') + '。');
+  if (L.cap_pct) {
+    rules.push(L.cap != null
+      ? `装备只从特惠价低于你当前金钱 ${L.cap_pct}%（${fmt(L.cap)} 金）的物品里出，都超出时不限。`
+      : `装备只从特惠价低于当前金钱 ${L.cap_pct}% 的物品里出，都超出时不限。`);
+  }
+  if (L.late_min_cost) rules.push(`后期关卡只出原价 ${fmt(L.late_min_cost)} 金以上的。`);
+  let html = `<div class="sub dim">${rules.join('')}</div>`;
+  const key = r => r.watched || r.in_pool || r.relevant || r.base;  // r.base：本英雄专属的升级版
+  const elig = r => r.eligible == null ? '' : (r.eligible ? '<span class="yes">当前金钱下可能出现</span>' : '<span class="dim">超出当前金钱范围</span>');
+  const tags = r => [r.watched && '<span class="badge star">关注</span>', r.in_pool && '<span class="badge pool">本英雄池</span>',
+    !r.in_pool && r.relevant && '<span class="badge pool">用得上</span>', r.owned && '<span class="badge">已拥有</span>',
+    r.base && `<span class="badge antique">本英雄刷出的是它（原为 ${esc(r.base_cn)}）</span>`].filter(Boolean).join('');
+  const main = items.filter(key), rest = items.filter(r => !key(r));
+  html += main.map(r => `<div class="entry"><div class="title"><span class="name">${itemName(r.name, r.cn)}</span>${tags(r)}
+      <span class="price">${fmt(r.sale)}</span><s class="dim">${fmt(r.price)}</s>${elig(r)}</div></div>`).join('');
+  if (rest.length) {
+    html += `<div class="sub">${main.length ? '其他' : '全部'}特惠物品（特惠价）</div><div class="chips">${rest.map(r =>
+      itemChip(r.name, `${r.cn} ${fmt(r.sale)}`, (r.owned ? 'have ' : '') + (r.eligible === false ? 'faded' : ''),
+        r.base ? `本英雄刷出的是它（原为 ${r.base_cn}）` : '')).join('')}</div>`;
+  }
+  return html;
+}
+
+function renderSouv(adv) {
+  if (!adv.hero) return '<div class="empty">识别到英雄后显示他能拿到的纪念品。</div>';
+  const S = adv.pool_souvenirs || {};
+  if (!(S.main && S.main.length)) return '<div class="empty">没有这个英雄的纪念品池数据。</div>';
+  const one = s => {
+    const st = (itemInfo.get(s.name) || {}).stats || {};
+    const txt = (st.abilities || []).map(a => richText(a.text)).join('<br>');
+    return `<div class="entry"><div class="title"><span class="name">${itemName(s.name, s.cn)}</span></div>${txt ? `<div class="sub souv">${txt}</div>` : ''}</div>`;
+  };
+  let html = '<div class="sub dim">纪念品是到时候三选一，游戏不会把选项发给助手，这里列出本英雄能出现的全部纪念品方便对照。</div>';
+  html += `<div class="sub">主池（${S.main.length}）</div>` + S.main.map(one).join('');
+  if (S.flex && S.flex.length) html += `<details><summary>补充池（${S.flex.length}）</summary>${S.flex.map(one).join('')}</details>`;
+  return html;
+}
+
+function renderSettings(adv) {
+  const s = adv.settings || {};
+  const keys = Object.values(s.hotkeys || {});
+  let html = `<label class="opt"><input type="checkbox" data-setting="only_with_dota"${s.only_with_dota ? ' checked' : ''}>
+      只在 Dota 2 在前台时显示悬浮图标（切到别的窗口时自动隐藏，没开游戏时照常显示）</label>
+    <label class="opt"><input type="checkbox" data-setting="click_through"${s.click_through ? ' checked' : ''}>
+      面板鼠标穿透（点击和悬停都落到游戏上；点圆标或按快捷键恢复）</label>`;
+  html += keys.length
+    ? `<div class="sub">快捷键（游戏里也能用，可以在 data/config.json 的 hotkeys 里改）</div>${keys.map(k =>
+      `<div class="aug-row"><span class="label">${esc(k.keys)}</span><span class="${k.ok ? '' : 'no'}">${esc(k.label)}${k.ok ? '' : '（注册失败，可能被其他程序占用）'}</span></div>`).join('')}`
+    : '<div class="sub dim">悬浮图标没开（--no-float）时没有快捷键。</div>';
+  return html;
+}
+
+async function postJSON(url, body) {
+  try {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!j.ok) toast(j.error || '保存失败');
+    return j;
+  } catch (e) { toast('保存失败：' + e); return null; }
+}
+
+document.addEventListener('click', ev => {
+  const b = ev.target.closest && ev.target.closest('[data-watch]');
+  if (!b || !last || !last.hero) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  postJSON('/api/watch', { hero: last.hero.id || last.hero.npc, item: b.dataset.watch, value: b.dataset.on !== '1' });
+});
+$('#sec-settings .body').addEventListener('change', ev => {
+  const k = ev.target.dataset && ev.target.dataset.setting;
+  if (k) postJSON('/api/settings', { [k]: ev.target.checked });
+});
+
+// ---------- 成就 ----------
+let hideDone = localStorage.getItem('ach:hideDone') === '1';
+
+function renderAch(adv) {
+  const p = adv.progress;
+  if (!p) return '<div class="empty">没有成就数据。</div>';
+  const a = p.antiques;
+  let html = `<div class="ach-top"><span class="dim">${p.account ? '账号 ' + esc(p.account) : '还没认出账号，收到游戏数据后会按账号分开记录'}</span>`
+    + `<label class="hide-done"><input type="checkbox" id="ach-hide"${hideDone ? ' checked' : ''}> 隐藏已完成</label></div>`;
+  html += `<div class="sub">打造古董：<b class="${a.complete ? 'yes' : 'price'}">${a.count}/${a.target}</b>`
+    + `（共 ${a.total} 件可计入。绿色是已打造；开着助手打出来的会自动记上，以前做过的点一下补记，再点取消）</div>`;
+  if (!a.list_known) html += '<div class="warn-text">没读到游戏里的计入清单，下面列的是活动里的全部古董。</div>';
+  html += '<div class="chips">' + a.items.map(it => {
+    const tip = it.crafted ? `${it.how === 'auto' ? '助手自动记录' : '手动标记'}，点击取消` : '点击标记为已打造';
+    return `<span class="chip toggle ${it.crafted ? 'have' : ''}" data-antique="${esc(it.name)}" title="${esc(tip)}">${ICO(it.name, 'ico-s')}${esc(it.cn)}</span>`;
+  }).join('') + '</div>';
+  const rows = p.achievements.filter(r => !(hideDone && r.done));
+  html += '<div class="ach-list">' + rows.map(r => {
+    const tag = r.auto ? '<span class="badge pool">自动完成</span>' : (r.auto_kind ? '<span class="badge" title="条件达成后自动勾选">自动</span>' : '');
+    return `<label class="ach${r.done ? ' done' : ''}${r.secret ? ' secret' : ''}">
+      <input type="checkbox" data-ach="${esc(r.id)}"${r.done ? ' checked' : ''}${r.auto ? ' disabled' : ''}>
+      <span class="name" ${r.secret ? 'title="隐藏成就：鼠标移上来才显示"' : ''}>${esc(r.cn)}</span>${r.note ? `<span class="dim">${esc(r.note)}</span>` : ''}
+      ${r.secret ? '<span class="badge">隐藏成就</span>' : ''}${tag}
+    </label>`;
+  }).join('') + '</div>';
+  if (!rows.length) html += '<div class="empty">已经全部完成。</div>';
+  return html;
+}
+
+async function postProgress(body) {
+  try {
+    const r = await fetch('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!j.ok) toast('保存失败');
+  } catch (e) { toast('保存失败：' + e); }
+}
+
+$('#sec-ach .body').addEventListener('click', ev => {
+  const chipEl = ev.target.closest('[data-antique]');
+  if (chipEl) postProgress({ type: 'antique', id: chipEl.dataset.antique, value: !chipEl.classList.contains('have') });
+});
+$('#sec-ach .body').addEventListener('change', ev => {
+  const t = ev.target;
+  if (t.id === 'ach-hide') {
+    hideDone = t.checked;
+    localStorage.setItem('ach:hideDone', hideDone ? '1' : '0');
+    if (last) $('#sec-ach .body').innerHTML = renderAch(last);
+  } else if (t.dataset && t.dataset.ach) {
+    postProgress({ type: 'achievement', id: t.dataset.ach, value: t.checked });
+  }
+});
+
+// ---------- 总渲染 ----------
+function render(adv) {
+  last = adv; receivedAt = Date.now();
+  const st = adv.status || {};
+  if (st.mode === 'gsi') lastGsi = adv;
+  if (!manualSynced && adv.manual) { manual = adv.manual; manualSynced = true; syncManualUI(); }
+
+  $('#conn').className = 'dot ' + (st.mode === 'manual' ? 'manual' : st.connected ? 'ok' : '');
+  $('#hero').textContent = adv.hero
+    ? `${adv.hero.cn}${adv.hero.level ? ' Lv' + adv.hero.level : ''}`
+    : (st.mode === 'manual' ? '手动模式（未选英雄）' : '等待游戏数据…');
+  $('#gold').textContent = adv.gold != null ? `${fmt(adv.gold)} 金` : '';
+  $('#notes').innerHTML = (st.notes || []).map(n => `<div class="note">${esc(n)}</div>`).join('');
+
+  $('#sec-watch .body').innerHTML = renderWatch(adv);
+  $('#sec-craft .body').innerHTML = renderCraft(adv.craftable || []);
+  $('#sec-ready .body').innerHTML = renderReady(adv.ready || []);
+  $('#sec-near .body').innerHTML = renderNear((adv.near || []).filter(e => !e.watched));
+  $('#sec-shop .body').innerHTML = renderShop(adv.shopping || []);
+  $('#sec-aug .body').innerHTML = renderAug(adv);
+  $('#sec-inv .body').innerHTML = renderInv(adv.inventory || []);
+  $('#sec-pool .body').innerHTML = renderPool(adv);
+  $('#sec-limited .body').innerHTML = renderLimited(adv);
+  $('#sec-souv .body').innerHTML = renderSouv(adv);
+  $('#sec-ach .body').innerHTML = renderAch(adv);
+  $('#sec-settings .body').innerHTML = renderSettings(adv);
+  $('#ach-count').textContent = adv.progress ? `已完成 ${adv.progress.done_count}/${adv.progress.total}` : '';
+
+  const m = st.meta || {};
+  const tj = m.tujian_built ? `<a href="https://miluantujian.com/" target="_blank" rel="noopener">迷乱奇境图鉴</a>（${esc(m.tujian_built)}，玩家整理，以游戏内为准）` : '';
+  $('#foot').innerHTML = `游戏数据：客户端 ${esc(m.client_version || '?')}，提取于 ${esc(m.gamedata_built || '?')}。` +
+    (adv.pool_source === 'game'
+      ? `英雄商店池、纪念品池、限时特惠和商店规则来自本机游戏文件${tj ? '；技能强化数值来自' + tj : ''}。`
+      : (tj ? `英雄商店池与强化数值来自${tj}。` : '')) +
+    '商店刷新是随机的，这里按配方和价格给出路线，不代表一定能刷到。';
+}
+
+setInterval(() => {
+  if (!last || !last.status) return;
+  const st = last.status;
+  if (st.gsi_age != null) {
+    const age = Math.round(st.gsi_age + (Date.now() - receivedAt) / 1000);
+    $('#conn').title = `最后一次收到游戏数据：${age} 秒前（共 ${st.gsi_count} 次）`;
+  } else {
+    $('#conn').title = '还没有收到游戏数据';
+  }
+}, 1000);
+
+// ---------- 手动模式 ----------
+function syncManualUI() {
+  $('#manual').hidden = !manual.enabled;
+  $('#btn-mode').textContent = manual.enabled ? '实时' : '手动';
+  $('#btn-mode').classList.toggle('on', manual.enabled);
+  if (catalog) {
+    const hero = catalog.heroes.find(h => h.id === manual.hero || h.npc === manual.hero);
+    $('#m-hero').value = hero ? hero.id : '';
+  }
+  $('#m-gold').value = manual.gold == null ? '' : manual.gold;
+  const byName = new Map((catalog ? catalog.items : []).map(i => [i.name, i]));
+  $('#m-list').innerHTML = manual.items.map((n, i) => {
+    const it = byName.get(n);
+    return `<span class="chip">${esc(it ? it.cn : n)}<span class="x" data-i="${i}" title="移除">×</span></span>`;
+  }).join('') || '<span class="empty">还没有物品。</span>';
+}
+
+async function pushManual() {
+  syncManualUI();
+  try {
+    await fetch('/api/manual', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(manual) });
+  } catch (e) { toast('提交失败：' + e); }
+}
+
+function resolveItem(text) {
+  const v = text.trim();
+  if (!v || !catalog) return null;
+  if (displayToName.has(v)) return displayToName.get(v);
+  const low = v.toLowerCase();
+  const hit = catalog.items.find(i => i.cn === v || (i.en && i.en.toLowerCase() === low))
+    || catalog.items.find(i => (i.cn && i.cn.includes(v)) || (i.en && i.en.toLowerCase().includes(low)));
+  return hit ? hit.name : null;
+}
+
+async function loadCatalog() {
+  const r = await fetch('/api/catalog');
+  catalog = await r.json();
+  catalog.items.forEach(i => itemInfo.set(i.name, i));
+  if (last) render(last);  // 目录到了以后补上图标和数值
+  catalog.items = catalog.items.filter(i => i.kind !== 'recipe' && i.kind !== 'souvenir');  // 手动输入物品时不列出卷轴和纪念品
+  const sel = $('#m-hero');
+  catalog.heroes.slice().sort((a, b) => a.cn.localeCompare(b.cn, 'zh-CN')).forEach(h => {
+    const o = document.createElement('option'); o.value = h.id; o.textContent = h.cn; sel.appendChild(o);
+  });
+  const count = new Map();
+  catalog.items.forEach(i => count.set(i.cn, (count.get(i.cn) || 0) + 1));
+  const dl = $('#m-items');
+  catalog.items.forEach(i => {
+    const display = count.get(i.cn) > 1 ? `${i.cn} · ${i.name.replace(/^item_/, '')}` : i.cn;
+    displayToName.set(display, i.name);
+    const o = document.createElement('option'); o.value = display; o.label = `${i.en} ${i.cost || ''}`; dl.appendChild(o);
+  });
+  syncManualUI();
+}
+
+$('#btn-mode').addEventListener('click', () => { manual.enabled = !manual.enabled; pushManual(); });
+$('#m-hero').addEventListener('change', e => { manual.hero = e.target.value || null; pushManual(); });
+$('#m-gold').addEventListener('change', e => { manual.gold = e.target.value === '' ? null : Number(e.target.value); pushManual(); });
+$('#m-search').addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  const name = resolveItem(e.target.value);
+  if (!name) { toast('没找到这个物品'); return; }
+  manual.items.push(name); e.target.value = ''; pushManual();
+});
+$('#m-list').addEventListener('click', e => {
+  const i = e.target.dataset && e.target.dataset.i;
+  if (i == null) return;
+  manual.items.splice(Number(i), 1); pushManual();
+});
+$('#m-clear').addEventListener('click', () => { manual.items = []; pushManual(); });
+$('#m-copy').addEventListener('click', () => {
+  if (!lastGsi || !lastGsi.inventory.length) { toast('还没有实时数据可复制'); return; }
+  manual.items = lastGsi.inventory.filter(i => ['inventory', 'backpack', 'stash'].includes(i.loc)).map(i => i.name);
+  manual.hero = lastGsi.hero ? (lastGsi.hero.id || lastGsi.hero.npc) : manual.hero;
+  manual.gold = lastGsi.gold;
+  pushManual(); toast('已复制实时数据');
+});
+
+$('#btn-pin').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/api/topmost', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on: !pinned }) });
+    const j = await r.json();
+    if (j.windows > 0) {
+      pinned = !pinned; $('#btn-pin').classList.toggle('on', pinned);
+      toast(pinned ? '已置顶（游戏需为无边框窗口模式）' : '已取消置顶');
+    } else {
+      toast(j.error === 'only local' ? '只能在运行助手的电脑上置顶' : '没找到助手窗口');
+    }
+  } catch (e) { toast('置顶失败：' + e); }
+});
+
+// ---------- 连接 ----------
+function connect() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('advice', ev => {
+    try { render(JSON.parse(ev.data)); } catch (err) { console.error(err); }
+  });
+  es.onerror = () => {
+    $('#conn').className = 'dot';
+    $('#hero').textContent = '与助手程序断开，正在重连…';
+  };
+}
+
+loadCatalog().catch(e => toast('加载物品列表失败：' + e));
+connect();
