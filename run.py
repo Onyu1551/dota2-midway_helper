@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 
-from midway import advisor, config, gamedata, gsi, overlay, paths, server, tujian
+from midway import advisor, config, diagnose, gamedata, gsi, overlay, paths, server, tujian
 from midway.icons import IconStore
 from midway.progress import Progress
 from midway.watchlist import Watchlist
@@ -103,12 +103,25 @@ def main() -> int:
         print(("已写入" if changed else "已存在") + f" GSI 配置：{path}")
         if changed:
             print("  → 如果 Dota 2 正开着，需要重启游戏后配置才会生效。")
-    launch = gsi.launch_options()
+    running = diagnose.processes()  # 正在运行的 Dota 2（Windows 以外返回空）
+    launch = gsi.launch_options(diagnose.steam_configs(running))
     if launch:
         for x in launch:
             print(f"Steam 账号 {x['account']} 的 Dota 2 启动选项：{x['options'] or '（空）'}")
-        if not any(x["has_flag"] for x in launch):
-            print(f"[需要你操作] Steam 库 → Dota 2 右键「属性」→「启动选项」里加上 {gsi.LAUNCH_FLAG} ，否则游戏不会推送数据。")
+        hints = gsi.launch_hints(launch)
+        if hints:
+            print("[需要你操作] " + hints[0])
+            for h in hints[1:]:
+                print("  " + h)
+    if running:
+        # 游戏开着时，它实际带的启动参数比 Steam 设置文件准
+        newest = max(running, key=lambda p: p.started or 0)
+        if newest.cmdline is None:
+            print("Dota 2 正在运行，但读不到它的启动参数。")
+        else:
+            chk = gsi.check_flag(newest.cmdline)
+            print(f"Dota 2 正在运行，启动参数里有 {gsi.LAUNCH_FLAG}。" if chk["ok"] else
+                  "[需要你操作] " + gsi.flag_hint(chk, "正在运行的 Dota 2 的启动参数") + "改好后重启 Dota 2。")
     display = overlay.dota_display_mode()
     if display == "fullscreen":
         print("[提示] Dota 2 是「全屏」显示模式，悬浮图标会被挡住：设置 → 视频 → 显示模式 改成「无边框窗口」。")
@@ -126,6 +139,11 @@ def main() -> int:
     app.launch = launch
     app.display_mode = display
     app.allow_lan = args.lan
+    # 收不到游戏数据时自动查原因（看正在运行的 Dota 2），游戏装在别处时把 GSI 配置也写过去
+    app.dota_dir = dota
+    app.gsi_port = cfg["port"]
+    app.diag_enabled = diagnose.IS_WIN and bool(dota)
+    app.auto_fix_cfg = True
     app.icons = IconStore(dota, data["items"], data.get("game", {}).get("client_version", ""))
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     url = f"http://127.0.0.1:{cfg['port']}/"
@@ -135,6 +153,7 @@ def main() -> int:
         print(f"[错误] 端口 {cfg['port']} 无法使用（{e}）。可能助手已经在运行了。")
         return 1
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
+    threading.Thread(target=app.run_diagnosis, kwargs={"force": True}, daemon=True).start()
     print(f"详情页地址：{url}")
     if args.lan:
         ip = lan_ip()

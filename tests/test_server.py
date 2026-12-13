@@ -3,13 +3,14 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from unittest import mock
 
 from midway import achievements as ach
-from midway import advisor, paths, server
+from midway import advisor, diagnose, gsi, paths, server
 from midway.progress import Progress
 from midway.watchlist import Watchlist
 from tests.test_advisor import GAMEDATA, TUJIAN, game_rules_data
@@ -198,6 +199,67 @@ class ServerTest(unittest.TestCase):
         cat = json.loads(get(self.base + "/api/catalog")[1])
         self.assertEqual(cat["heroes"][0]["id"], "hero_x")
         self.assertIn("item_apex", [i["name"] for i in cat["items"]])
+
+
+class DiagnosisAppTest(unittest.TestCase):
+    """收不到游戏数据时的诊断接进 App 以后：提示内容、自动补写配置、令牌对不上。不起 HTTP 服务。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.logs = []
+        self.app = server.App(advisor.Catalog(GAMEDATA, TUJIAN), "T", log=self.logs.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def notes(self):
+        return self.app.advice()["status"]["notes"]
+
+    def test_disabled_by_default(self):
+        self.assertIsNone(self.app.run_diagnosis(force=True))  # 测试里不会去读真实的游戏进程
+
+    def test_fallback_hint_for_typo(self):
+        chk = gsi.check_flag("-gamestateintergration")
+        self.app.launch = [{"account": "1", "options": "-gamestateintergration", "has_flag": False, "flag": chk}]
+        notes = self.notes()
+        self.assertTrue(notes[0].startswith("还没收到游戏数据"))
+        self.assertTrue(any("「-gamestateintergration」，拼写不对" in n for n in notes), notes)
+
+    def test_bad_token_note(self):
+        self.app.note_bad_token()
+        self.assertIn("令牌对不上", self.notes()[0])
+        self.assertTrue(any("令牌对不上" in m for m in self.logs))
+
+    def test_game_in_other_folder_gets_cfg_and_restart_note(self):
+        real = os.path.join(self.tmp.name, "lib2", "dota 2 beta")
+        os.makedirs(os.path.join(real, "game", "dota"))
+        exe = os.path.join(real, "game", "bin", "win64", "dota2.exe")
+        proc = diagnose.Proc(pid=10, ppid=5, name="dota2.exe", exe=exe,
+                             cmdline=f'"{exe}" -perfectworld -gamestateintegration', started=time.time() - 600)
+        ok = gsi.check_flag("-gamestateintegration")
+        app = self.app
+        app.diag_enabled, app.auto_fix_cfg = True, True
+        app.dota_dir, app.gsi_port = os.path.join(self.tmp.name, "lib1", "dota 2 beta"), 3010
+        with mock.patch.object(diagnose, "processes", return_value=[proc]), \
+                mock.patch.object(diagnose, "steam_configs", return_value=[]), \
+                mock.patch.object(gsi, "launch_options",
+                                  return_value=[{"account": "1", "options": "", "has_flag": True, "flag": ok}]):
+            res = app.run_diagnosis(force=True)
+        self.assertEqual(res["state"], "restart")
+        cfg_path = os.path.join(real, "game", "dota", "cfg", "gamestate_integration", gsi.CFG_NAME)
+        with open(cfg_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), gsi.cfg_text(3010, "T"))
+        notes = self.notes()
+        self.assertIn("重启一次 Dota 2", notes[0])
+        self.assertIn(real, notes[-1])
+        self.assertTrue(any("已把 GSI 配置写到" in m for m in self.logs))
+        # 收到数据以后不再诊断
+        with open(FIXTURE, encoding="utf-8") as f:
+            payload = json.load(f)
+        with mock.patch.object(paths, "LOG_DIR", self.tmp.name):
+            app.on_gsi(payload)
+        self.assertIsNone(app.run_diagnosis(force=True))
+        self.assertFalse(any(n.startswith("还没收到游戏数据") for n in self.notes()))
 
 
 class WatchSettingsServerTest(unittest.TestCase):

@@ -14,11 +14,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import advisor, gsi, overlay, paths
+from . import advisor, diagnose, gsi, overlay, paths
 from .progress import Progress
 from .watchlist import Watchlist
 
 GSI_STALE_SEC = 15
+DIAG_INTERVAL = 10  # 还没收到游戏数据时，每隔几秒查一次原因
+BAD_TOKEN_NOTE_SEC = 60
 MAX_GSI_BODY = 2 * 1024 * 1024
 MAX_API_BODY = 64 * 1024
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -56,6 +58,16 @@ class App:
         self.display_mode: str | None = None
         self.allow_lan = False  # --lan 时允许用局域网 IP 访问
         self.icons = None  # IconStore，由 run.py 设置
+        # 收不到游戏数据时的诊断。由 run.py 打开；测试里默认关闭，免得读到真实的游戏进程、往游戏目录里写文件
+        self.diag_enabled = False
+        self.auto_fix_cfg = False  # 正在运行的游戏装在别处时，把 GSI 配置也写进那个目录
+        self.dota_dir: str | None = None  # 助手写入 GSI 配置的 Dota 2 目录
+        self.gsi_port: int | None = None
+        self.gsi_diag: dict | None = None
+        self._diag_at = 0.0
+        self._diag_lock = threading.Lock()
+        self._diag_err_logged = False
+        self.bad_token_at = 0.0  # 最近一次收到令牌不对的推送：游戏在用旧的 GSI 配置
 
     # ---- 状态 ----
     def on_gsi(self, payload: dict) -> None:
@@ -69,11 +81,70 @@ class App:
         if first:
             self.log(f"已收到第一份 GSI 数据：地图={state['map'].get('name')} 自定义模式={state['map'].get('customgamename')}"
                      f" 英雄={state['hero_name']} 物品数={len(state['items'])}")
+            if self.launch and not any(x.get("has_flag") for x in self.launch):
+                self.log(f"（游戏数据已经收到了，说明 {gsi.LAUNCH_FLAG} 生效了。前面说 Steam 设置里没找到它，"
+                         "多半是设置文件还没更新，不用管那条提示。）")
         if self.progress:
             bag = [it["name"] for it in state["items"] if it.get("loc") in advisor.BAG_LOCS]
             self.progress.observe(payload, bag)
         self._record(payload, state)
         self.broadcast()
+
+    # ---- 收不到游戏数据时的诊断 ----
+    def note_bad_token(self) -> None:
+        """收到了令牌不对的推送：游戏开着，但加载的是旧的 GSI 配置（比如换了助手的文件夹、令牌变了）。"""
+        first = not self.bad_token_at
+        self.bad_token_at = time.time()
+        if first and not self.gsi_count:
+            self.log("收到了游戏发来的数据，但令牌对不上：游戏用的还是旧的 GSI 配置，重启一次 Dota 2 就好。")
+            with self.lock:
+                self.version += 1
+            self.broadcast(force=True)
+
+    def run_diagnosis(self, force: bool = False) -> dict | None:
+        """还没收到过游戏数据时查原因：看正在运行的 Dota 2 的启动参数、安装目录和启动时间。
+        在 ticker 线程里每 DIAG_INTERVAL 秒跑一次；结果放在 gsi_diag，advice() 里显示。"""
+        if not self.diag_enabled or self.gsi_count:
+            return None
+        if not self._diag_lock.acquire(blocking=False):
+            return self.gsi_diag
+        try:
+            now = time.time()
+            if not force and now - self._diag_at < DIAG_INTERVAL:
+                return self.gsi_diag
+            self._diag_at = now
+            procs = diagnose.processes()
+            launch = gsi.launch_options(diagnose.steam_configs(procs))
+            expected = gsi.cfg_text(self.gsi_port, self.token) if self.gsi_port else None
+
+            def cfg_of(root):
+                return diagnose.cfg_info(root, expected) if expected else None
+
+            res = diagnose.diagnose(procs, launch, self.dota_dir, cfg_of, now)
+            if res["install_to"] and self.auto_fix_cfg and self.gsi_port:
+                target = res["install_to"]
+                try:
+                    path, _ = gsi.install_cfg(self.gsi_port, self.token, target)
+                except OSError as e:
+                    self.log(f"往 {target} 写 GSI 配置失败：{e}")
+                else:
+                    self.log(f"正在运行的 Dota 2 装在 {target}，已把 GSI 配置写到 {path}，重启 Dota 2 后生效。")
+                    if res["state"] == "other_install":
+                        self.log(f"  物品数据还是从 {self.dota_dir} 读的；如果那是旧的残留文件，可以删掉它，"
+                                 "或者设置环境变量 DOTA_DIR 指向正在用的游戏目录。")
+                    res = diagnose.diagnose(procs, launch, self.dota_dir, cfg_of, now)
+                    res["notes"].append(f"已经把 GSI 配置写进了正在运行的游戏目录「{target}」。")
+            self.launch = launch
+            old, self.gsi_diag = self.gsi_diag, res
+            if old is None or old["notes"] != res["notes"]:
+                if old is None or old["state"] != res["state"]:
+                    self.log("连接诊断：" + " ".join(res["notes"]))
+                with self.lock:
+                    self.version += 1
+                self.broadcast(force=True)
+            return res
+        finally:
+            self._diag_lock.release()
 
     # ---- 本地配置 / 关注 / 设置 ----
     def update_config(self, section: str, **kw) -> dict:
@@ -220,9 +291,13 @@ class App:
         notes = []
         if mode == "gsi":
             if not self.gsi_count:
-                notes.append("还没收到游戏数据：请确认 Steam 启动选项含 -gamestateintegration，且添加配置后已重启 Dota 2。")
-                if self.launch and not any(x["has_flag"] for x in self.launch):
-                    notes.append("检测到你的 Dota 2 启动选项里没有 -gamestateintegration。")
+                if self.bad_token_at and time.time() - self.bad_token_at < BAD_TOKEN_NOTE_SEC:
+                    notes.append(diagnose.HEAD + "游戏在发数据，但用的是旧的 GSI 配置（令牌对不上），重启一次 Dota 2 就好。")
+                elif self.gsi_diag:
+                    notes.extend(self.gsi_diag["notes"])
+                else:
+                    notes.append(diagnose.HEAD + f"请确认 Steam 启动选项含 {gsi.LAUNCH_FLAG}，且添加配置后已重启 Dota 2。")
+                    notes.extend(gsi.launch_hints(self.launch))
             elif age is not None and age > GSI_STALE_SEC:
                 notes.append(f"已 {int(age)} 秒没收到游戏数据（游戏可能已关闭或在主菜单）。")
             elif not state.get("hero_name"):
@@ -295,6 +370,12 @@ class App:
             if conn != last_conn:
                 last_conn = conn
                 self.broadcast(force=True)
+            try:
+                self.run_diagnosis()
+            except Exception as e:  # noqa: BLE001 - 诊断出错不能影响服务
+                if not self._diag_err_logged:
+                    self._diag_err_logged = True
+                    self.log(f"连接诊断出错：{e!r}")
 
     def catalog_payload(self) -> dict:
         items = []
@@ -384,6 +465,7 @@ def make_handler(app: App):
                     return self._json({"error": "bad payload"}, 400)
                 token = str((payload.get("auth") or {}).get("token") or "")
                 if not hmac.compare_digest(token, app.token):
+                    app.note_bad_token()
                     return self._json({"error": "bad token"}, 403)
                 app.on_gsi(payload)
                 return self._json({"ok": True})
