@@ -16,6 +16,18 @@
 
 只用 Python 标准库，不需要安装任何第三方包。
 
+## 需要准备什么
+
+- **Windows 10 / 11**，Steam 版 **Dota 2**，并且在游戏里**进入过一次迷乱奇境**（活动文件要先下载到本机，助手从这些文件里读物品和商店数据）。
+- **Python 3.10 或更新版本**：
+  1. 到 [python.org](https://www.python.org/downloads/) 下载 Windows 安装包。
+  2. 安装程序第一页**勾选「Add python.exe to PATH」**，再点「Install Now」。默认安装已经带有悬浮图标要用的 tkinter，其他选项不用改。
+  3. 装完后打开「命令提示符」，输入 `python --version`，显示 3.10 以上的版本号就行。
+- **下载本项目**：在 GitHub 页面点绿色的「Code」→「Download ZIP」，解压到任意文件夹，`启动助手.bat` 就在里面。会用 git 的也可以 `git clone`。
+- 第一次运行时会联网下载一次图鉴数据（技能强化数值）。没网也能用，只是没有强化建议。
+
+双击 `启动助手.bat` 后如果提示 `Python not found`，说明安装 Python 时没勾「Add python.exe to PATH」：重新运行 Python 安装包，选「Modify」→「Next」，勾选「Add Python to environment variables」，再点「Install」。
+
 ## 第一次使用
 
 1. **加启动选项**（只需一次）：Steam 库 → 右键 Dota 2 →「属性」→「启动选项」，在已有内容后面加上 `-gamestateintegration`。
