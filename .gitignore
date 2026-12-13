@@ -11,6 +11,10 @@ logs/
 __pycache__/
 *.pyc
 
+# 打包（python build_exe.py）的中间文件和输出；压缩包单独上传到 GitHub Release
+build/
+dist/
+
 # 临时文件
 *.tmp
 _scratch/

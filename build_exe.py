@@ -1,0 +1,100 @@
+"""把助手打包成不用装 Python 的 Windows 免安装版（PyInstaller，文件夹模式）。
+
+用法：python build_exe.py 1.0.0
+输出：
+  dist/MidwayHelper/                          程序文件夹，双击里面的 MidwayHelper.exe
+  dist/MidwayHelper-v1.0.0-windows-x64.zip    发布用的压缩包，上传到 GitHub Release
+打包工具装在 build/venv 里，不影响本机的 Python；助手运行时仍然只用标准库。
+国内下载 PyInstaller 慢的话，先设置镜像：set PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import venv
+import zipfile
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+BUILD = os.path.join(ROOT, "build")
+VENV = os.path.join(BUILD, "venv")
+DIST = os.path.join(ROOT, "dist")
+NAME = "MidwayHelper"
+PYINSTALLER = "pyinstaller>=6.10,<7"
+# 用户在程序文件夹里运行过以后会生成这些，压缩包里不能带（有令牌、Steam 账号等）
+PRIVATE = ("data", "logs")
+
+GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
+
+1. 先把压缩包完整解压（不要只拿出 exe），再双击 MidwayHelper.exe。
+2. Windows 可能提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。
+   这个程序没有数字签名，所以会这样提示。
+3. Steam 库 → 右键 Dota 2 →「属性」→「启动选项」，在已有内容后面加上 -gamestateintegration。
+4. Dota 2 设置 → 视频 → 显示模式 选「无边框窗口」（全屏模式下悬浮窗会被挡住）。
+5. 第一次启动会从本机游戏文件提取数据，并在 Dota 2 目录里写入 GSI 配置文件。
+   之后重启一次 Dota 2，进入迷乱奇境，屏幕边上的圆标就会自动刷新。
+
+快捷键：Ctrl+Alt+F9 展开/收起面板，Ctrl+Alt+F10 隐藏/显示，Ctrl+Alt+F11 鼠标穿透。
+需要先在游戏里进入过一次迷乱奇境（活动文件要先下载到本机）。
+
+数据和设置保存在本文件夹的 data\\ 里，诊断记录在 logs\\ 里，不要发给别人。
+升级到新版本时，把旧版文件夹里的 data 文件夹复制到新版文件夹里，关注列表、成就记录和设置都会保留；
+不复制也能用，只是要再重启一次 Dota 2。
+完整说明见项目 GitHub 页面上的 README。
+"""
+
+
+def venv_python() -> str:
+    py = os.path.join(VENV, "Scripts", "python.exe")
+    if not os.path.isfile(py):
+        print("创建打包用的虚拟环境 build/venv …")
+        venv.create(VENV, with_pip=True)
+    print(f"安装 {PYINSTALLER} …")
+    subprocess.check_call([py, "-m", "pip", "install", "--disable-pip-version-check", "-q", PYINSTALLER])
+    return py
+
+
+def build(py: str) -> str:
+    print("打包中（约一分钟）…")
+    subprocess.check_call([
+        py, "-m", "PyInstaller", "--noconfirm", "--clean", "--console", "--name", NAME,
+        "--add-data", f"{os.path.join(ROOT, 'web')}{os.pathsep}web",
+        "--hidden-import", "midway.floater",  # 悬浮窗是在函数里按需导入的
+        "--distpath", DIST, "--workpath", os.path.join(BUILD, "pyinstaller"), "--specpath", BUILD,
+        os.path.join(ROOT, "run.py"),
+    ], cwd=ROOT)
+    return os.path.join(DIST, NAME)
+
+
+def package(app: str, version: str) -> str:
+    with open(os.path.join(app, "使用说明.txt"), "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(GUIDE.format(version=version))
+    shutil.copyfile(os.path.join(ROOT, "README.md"), os.path.join(app, "README.md"))
+    zpath = os.path.join(DIST, f"{NAME}-{version}-windows-x64.zip")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for dp, dn, fn in os.walk(app):
+            if os.path.normpath(dp) == os.path.normpath(app):
+                dn[:] = [d for d in dn if d not in PRIVATE]
+            for name in fn:
+                full = os.path.join(dp, name)
+                z.write(full, os.path.join(NAME, os.path.relpath(full, app)))
+    return zpath
+
+
+def main() -> int:
+    if sys.platform != "win32":
+        print("只能在 Windows 上打包。")
+        return 1
+    version = sys.argv[1] if len(sys.argv) > 1 else "dev"
+    if not version.startswith("v") and version != "dev":
+        version = "v" + version
+    app = build(venv_python())
+    zpath = package(app, version)
+    size = os.path.getsize(zpath) / 1024 / 1024
+    print(f"\n完成：\n  程序文件夹 {app}\n  发布压缩包 {zpath}（{size:.1f} MB）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

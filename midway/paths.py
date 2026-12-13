@@ -7,11 +7,22 @@ import sys
 
 from . import kv
 
-PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def _locate(frozen: bool, executable: str, bundle: str | None, here: str) -> tuple[str, str]:
+    """返回 (放 data/ 和 logs/ 的目录, 放 web/ 的目录)。
+    源码运行时两者都是项目目录；打包成 exe（PyInstaller）后，数据放在 exe 所在的文件夹，网页文件在打包资源里。"""
+    if frozen:
+        app = os.path.dirname(os.path.abspath(executable))
+        return app, bundle or app
+    project = os.path.dirname(os.path.dirname(os.path.abspath(here)))
+    return project, project
+
+
+FROZEN = bool(getattr(sys, "frozen", False))
+PROJECT_DIR, RESOURCE_DIR = _locate(FROZEN, sys.executable, getattr(sys, "_MEIPASS", None), __file__)
 DATA_DIR = os.path.join(PROJECT_DIR, "data")
 CACHE_DIR = os.path.join(DATA_DIR, "cache")
 LOG_DIR = os.path.join(PROJECT_DIR, "logs")
-WEB_DIR = os.path.join(PROJECT_DIR, "web")
+WEB_DIR = os.path.join(RESOURCE_DIR, "web")
 GAMEDATA_JSON = os.path.join(DATA_DIR, "gamedata.json")
 TUJIAN_JSON = os.path.join(DATA_DIR, "tujian.json")
 CONFIG_JSON = os.path.join(DATA_DIR, "config.json")

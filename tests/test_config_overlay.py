@@ -7,6 +7,22 @@ from unittest import mock
 from midway import config, overlay, paths
 
 
+class PathsTest(unittest.TestCase):
+    def test_source_run_uses_project_dir(self):
+        here = os.path.join("C:\\", "proj", "midway", "paths.py")
+        self.assertEqual(paths._locate(False, "C:\\py\\python.exe", None, here), ("C:\\proj", "C:\\proj"))
+
+    def test_frozen_exe_keeps_data_next_to_exe(self):
+        app, res = paths._locate(True, "D:\\Games\\MidwayHelper\\MidwayHelper.exe",
+                                 "D:\\Games\\MidwayHelper\\_internal", "ignored")
+        self.assertEqual(app, "D:\\Games\\MidwayHelper")  # data/、logs/ 放在 exe 旁边
+        self.assertEqual(res, "D:\\Games\\MidwayHelper\\_internal")  # web/ 在打包资源里
+
+    def test_current_run_is_not_frozen(self):
+        self.assertFalse(paths.FROZEN)
+        self.assertTrue(os.path.isfile(os.path.join(paths.WEB_DIR, "index.html")))
+
+
 class ConfigTest(unittest.TestCase):
     def test_ensure_creates_and_keeps_extra_keys(self):
         with tempfile.TemporaryDirectory() as d:

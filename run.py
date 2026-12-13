@@ -16,6 +16,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 
 from midway import advisor, config, gamedata, gsi, overlay, paths, server, tujian
 from midway.icons import IconStore
@@ -71,6 +72,8 @@ def main() -> int:
     ap.add_argument("--update-tujian", action="store_true", help="重新下载图鉴数据")
     ap.add_argument("--check", action="store_true", help="只做自检后退出")
     args = ap.parse_args()
+    if paths.FROZEN and overlay.own_console():
+        args.minimize_console = True  # 双击 exe：和 启动助手.bat 一样，悬浮图标出来后把命令行窗口最小化
 
     print("== 迷乱奇境实时出装助手 ==")
     cfg = config.ensure(args.port)
@@ -156,4 +159,13 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        code = main()
+    except Exception:  # noqa: BLE001
+        if not paths.FROZEN:
+            raise
+        traceback.print_exc()
+        code = 1
+    if code and paths.FROZEN and overlay.own_console():
+        input("按回车键关闭窗口…")  # 双击 exe 出错时，窗口不会一闪而过
+    sys.exit(code)

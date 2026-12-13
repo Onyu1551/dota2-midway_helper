@@ -235,11 +235,19 @@ def point_visible(x: int, y: int) -> bool:
 
 
 def minimize_console() -> None:
-    """把启动助手的命令行窗口最小化（只在双击 启动助手.bat 时使用）。"""
+    """把启动助手的命令行窗口最小化（只在双击 启动助手.bat 或 exe 时使用）。"""
     if IS_WIN:
         hwnd = ctypes.windll.kernel32.GetConsoleWindow()
         if hwnd:
             _user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+
+
+def own_console() -> bool:
+    """命令行窗口是不是只属于本进程：双击 exe 启动时是；在命令提示符里运行时不是（还有 cmd 自己）。"""
+    if not IS_WIN:
+        return False
+    procs = (wintypes.DWORD * 4)()
+    return ctypes.windll.kernel32.GetConsoleProcessList(procs, 4) == 1
 
 
 # ---------------------------------------------------------------- Dota 2 设置

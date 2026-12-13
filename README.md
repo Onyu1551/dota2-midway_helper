@@ -19,7 +19,8 @@
 ## 需要准备什么
 
 - **Windows 10 / 11**，Steam 版 **Dota 2**，并且在游戏里**进入过一次迷乱奇境**（活动文件要先下载到本机，助手从这些文件里读物品和商店数据）。
-- **Python 3.10 或更新版本**：
+- **不想装 Python**：到 GitHub 页面右侧的 **Releases** 下载 `MidwayHelper-版本号-windows-x64.zip`，完整解压后双击 `MidwayHelper.exe`，看压缩包里的 `使用说明.txt` 就行，下面 Python 和下载项目这两条都可以跳过。程序没有数字签名，Windows 可能提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。
+- **Python 3.10 或更新版本**（用源码运行时需要）：
   1. 到 [python.org](https://www.python.org/downloads/) 下载 Windows 安装包。
   2. 安装程序第一页**勾选「Add python.exe to PATH」**，再点「Install Now」。默认安装已经带有悬浮图标要用的 tkinter，其他选项不用改。
   3. 装完后打开「命令提示符」，输入 `python --version`，显示 3.10 以上的版本号就行。
@@ -102,6 +103,18 @@
 | `python run.py --rebuild` | 强制重新提取游戏物品数据（一般不需要，游戏文件变化时会自动重新提取） |
 | `python run.py --port 3020` | 换端口（会同步改写 GSI 配置，之后要重启 Dota 2） |
 | `python -m unittest discover -s tests -t .` | 运行测试 |
+| `python build_exe.py 1.0.0` | 打包免安装版，见下面「打包免安装版」 |
+
+## 打包免安装版
+
+`python build_exe.py 1.0.0` 会生成：
+
+- `dist/MidwayHelper/`：程序文件夹，双击里面的 `MidwayHelper.exe`；
+- `dist/MidwayHelper-v1.0.0-windows-x64.zip`：发布用的压缩包，上传到 GitHub Release 的附件里。
+
+打包工具 PyInstaller 装在 `build/venv` 里（第一次要联网下载，国内慢的话先运行 `set PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`），不影响本机的 Python，助手运行时仍然只用标准库。`build/` 和 `dist/` 不会上传到 GitHub，可以随时删掉。
+
+免安装版把数据存在 exe 旁边的 `data/`、`logs/` 里。打包脚本做压缩包时会跳过这两个文件夹，所以在程序文件夹里试运行过也不会把令牌、账号这些带进去。
 
 ## 数据从哪来
 
@@ -146,6 +159,7 @@
 ```
 run.py              启动入口
 启动助手.bat         双击启动
+build_exe.py        打包免安装版（PyInstaller）
 midway/
   vpk.py            VPK 读取（标准库实现）
   kv.py             Valve KeyValues 文本解析
