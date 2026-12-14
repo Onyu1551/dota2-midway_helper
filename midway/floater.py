@@ -6,7 +6,8 @@
 点一下展开精简建议面板，再点一下收起；面板里的「详情」打开完整网页。
 
 只用 tkinter（Python 自带）。Windows 上窗口置顶、不进任务栏、点击时不抢游戏焦点。
-要盖在游戏上面，Dota 2 需要「无边框窗口」显示模式。
+Dota 2 用「无边框窗口」或「窗口化」都能盖在游戏上面（独占全屏不行）。没拖过圆标时，圆标停在游戏画面的右边缘，
+窗口化时游戏窗口挪到哪里跟到哪里；拖过以后按保存的位置放，只在那个位置已经不在任何屏幕上时才挪回来。
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK 
 # 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
 WINDOW_NAME = "MidwayHelperFloat"
 KEY_RGB = (0xff, 0x00, 0xfe)
+FOLLOW_EVERY = 2.0  # 没拖过圆标时，多久看一次游戏窗口挪没挪
 
 
 def _hex(rgb) -> str:
@@ -252,6 +254,38 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
     }
 
 
+def pick_text(p: dict | None) -> str:
+    """悬停卡片里的一行选取率参考。p 是 advisor 给的 pick（metastats 的查询结果）。"""
+    if not p:
+        return ""
+    low = "，样本少" if p.get("low_sample") else ""
+    if p.get("scope") == "hero":
+        who = f"该英雄 {p.get('hero_n') or 0:,} " + ("条" if "n5_pct" in p else "人次")
+    else:
+        who = "全英雄"
+    if "n5_pct" in p:
+        return f"参考选取率：难度5+ 胜利构筑 {p['n5_pct']:g}%（{who}{low}）"
+    return f"参考选取率：通关局 {p['win_pct']:g}%（全对局 {p['all_pct']:g}%，{who}{low}）"
+
+def initial_position(saved, size: int, margin: int, dota_rect, area_of, visible, screen) -> tuple[int, int]:
+    """圆标的初始位置（屏幕物理像素）。
+    saved：保存过的 (x, y) 或 None；dota_rect：游戏客户区 (x, y, 宽, 高) 或 None；
+    area_of(x, y)：那个点所在显示器的工作区 (左, 上, 右, 下)；visible(x, y)：那个点在不在某个显示器上；screen：主屏 (宽, 高)。
+    保存过且还在屏幕上：用保存的位置，只往里挪到整个圆标都在工作区里；
+    没保存过：有游戏窗口时放在游戏画面右边缘、上下 30% 处（窗口化时游戏不一定在主屏、也不一定铺满屏幕），否则放在主屏右边。"""
+    def clamp(x, y):
+        left, top, right, bottom = area_of(x + size // 2, y + size // 2) or (0, 0, screen[0], screen[1])
+        return int(max(left, min(x, right - size))), int(max(top, min(y, bottom - size)))
+
+    if saved and visible(saved[0] + size // 2, saved[1] + size // 2):
+        return clamp(*saved)
+    if dota_rect and dota_rect[2] > 0 and dota_rect[3] > 0:
+        dx, dy, dw, dh = dota_rect
+        return clamp(dx + dw - size - margin, dy + int(dh * 0.3))
+    left, top, right, bottom = area_of(screen[0] // 2, screen[1] // 2) or (0, 0, screen[0], screen[1])
+    return clamp(right - size - margin, top + int((bottom - top) * 0.3))
+
+
 def seen_summary(marks) -> list[dict]:
     """商店里认出来、要画框的东西，给面板显示（同一件物品在同一处只列一次）。"""
     out, keys = [], set()
@@ -361,6 +395,12 @@ class Floater:
         self._hidden_user = False  # 快捷键隐藏
         self._hidden_auto = False  # 「只在 Dota 在前台时显示」时，切出游戏自动隐藏
         self._click_through = bool((cfg.get("floater") or {}).get("click_through"))
+        f0 = cfg.get("floater") or {}
+        # 没拖过圆标（没保存位置）时，圆标跟着游戏窗口放；拖过一次以后就按保存的位置
+        self._follow = not (isinstance(f0.get("x"), int) and isinstance(f0.get("y"), int))
+        self._followed_rect = None
+        self._last_follow = 0.0
+        self._hero_npc = None
         self.root = tk.Tk(className=WINDOW_NAME)
         self.root.withdraw()
         self.root.title(WINDOW_NAME)
@@ -522,6 +562,7 @@ class Floater:
             "t_val": {"font": self.f_bold, "foreground": "#ffffff"},
             "t_dim": {"foreground": C["dim"]},
             "t_hint": {"foreground": C["hint"]},
+            "t_pick": {"foreground": C["info"]},
             "t_gap": {"spacing1": self.px(6)},
         }.items():
             t.tag_configure(tag, **opts)
@@ -536,14 +577,37 @@ class Floater:
         self.tip_hwnd = overlay.make_overlay_window(tp)
         tp.withdraw()
 
+    def _dota_rect(self):
+        """游戏客户区（不在前台也算）；没开游戏、最小化时为 None。"""
+        return screencap.client_rect(overlay.find_dota_window()) if overlay.IS_WIN else None
+
     def _initial_pos(self, size: int) -> tuple[int, int]:
         f = self.cfg.get("floater") or {}
         x, y = f.get("x"), f.get("y")
-        if isinstance(x, int) and isinstance(y, int) and overlay.point_visible(x + size // 2, y + size // 2):
-            return x, y
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        left, top, right, bottom = overlay.work_area(sw // 2, sh // 2) or (0, 0, sw, sh)
-        return right - size - self.px(16), top + int((bottom - top) * 0.3)
+        saved = (x, y) if isinstance(x, int) and isinstance(y, int) else None
+        rect = None if saved else self._dota_rect()
+        self._followed_rect = rect
+        return initial_position(saved, size, self.px(16), rect, overlay.work_area, overlay.point_visible,
+                                (self.root.winfo_screenwidth(), self.root.winfo_screenheight()))
+
+    def _follow_dota(self, now: float):
+        """没拖过圆标时：游戏窗口挪了、改了大小（窗口化），圆标跟过去，仍然停在游戏画面右边缘。"""
+        if not self._follow or self._drag or now - self._last_follow < FOLLOW_EVERY:
+            return
+        self._last_follow = now
+        rect = self._dota_rect()
+        if not rect or rect == self._followed_rect:
+            return
+        self._followed_rect = rect
+        size = self.px(ICON)
+        pos = initial_position(None, size, self.px(16), rect, overlay.work_area, overlay.point_visible,
+                               (self.root.winfo_screenwidth(), self.root.winfo_screenheight()))
+        if pos != self._pos:
+            self._pos = pos
+            self.root.geometry(f"+{pos[0]}+{pos[1]}")
+            self._hide_tip()
+            if self.panel_open:
+                self._fit_panel()
 
     # ---------------------------------------------------------------- 绘制
     def _paint_icon(self, view: dict, flash: bool = False):
@@ -712,11 +776,22 @@ class Floater:
                 t.insert("end", "\n· " + route(r), ("t_dim",))
         if cat.shop_only(name) and recipes:
             t.insert("end", "\n不能从物品栏合成，配件齐了也要等商店刷出它", ("t_dim", "t_gap"))
+        line = pick_text(self._pick(name, it.get("kind")))
+        if line:
+            t.insert("end", "\n" + line, ("t_pick", "t_gap"))
         if getattr(self.app, "watchlist", None) is not None:
             t.insert("end", "\n右键物品名：加入 / 取消关注", ("t_hint", "t_gap"))
         t.configure(state="disabled")
         self._tip_item = name
         self._fit_tip()
+
+    def _pick(self, name: str, kind: str | None) -> dict | None:
+        meta = getattr(self.app.cat, "meta", None)
+        if not meta:
+            return None
+        if kind == "souvenir":
+            return meta.souvenir(self._hero_npc, name)
+        return meta.item(self._hero_npc, name)
 
     def _insert_marked(self, text: str, base: str | None = None):
         """说明文字里 ⟦数值⟧ 加粗显示。"""
@@ -916,6 +991,7 @@ class Floater:
         if not d:
             return
         if d[4]:
+            self._follow = False  # 玩家自己放过位置：以后按保存的位置，不再跟着游戏窗口
             self._save(x=self._pos[0], y=self._pos[1])
         elif click_toggles:
             if self._click_through and self.panel_open:
@@ -952,6 +1028,7 @@ class Floater:
     # ---------------------------------------------------------------- 刷新
     def refresh(self, force: bool = False):
         adv = self.app.advice()
+        self._hero_npc = (adv.get("hero") or {}).get("npc")
         if self.shop is not None:
             self.shop.update(adv)
             if self._marks_state and self._marks_state[1]:
@@ -979,8 +1056,11 @@ class Floater:
         on = bool(f.get("shop_marks", True)) and not self._hidden_user
         self.shop.enabled = on
         ver, marks = self.shop.snapshot()
-        if marks and on and overlay.foreground_dota() is None and overlay.IS_WIN:
-            on = False  # 读屏线程最多一秒后才发现切出了游戏，这里先撤
+        if marks and on and overlay.IS_WIN:
+            # 读屏线程最多一秒后才发现切出了游戏、或者窗口化时游戏窗口被拖走 / 改了大小，这里先撤，不留在旧位置
+            fg = overlay.foreground_dota()
+            if fg is None or self.shop.stale(screencap.client_rect(fg)):
+                on = False
         state = (ver, on)
         if state != self._marks_state:
             self._marks_state = state
@@ -1033,6 +1113,7 @@ class Floater:
                 self._apply_visibility()
             if self.shop is not None:
                 self._sync_marks(f, now)
+            self._follow_dota(now)
             v = self.app.version
             if v != self._seen or now - self._last_refresh >= 2:
                 self._seen, self._last_refresh = v, now

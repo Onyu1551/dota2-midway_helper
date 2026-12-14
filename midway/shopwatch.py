@@ -1,6 +1,7 @@
 """后台读商店：Dota 2 在前台、有关注的物品时，每隔半秒到一秒截一次商店那块画面，认出商品，算出要画的框。
 
 只截屏、不读游戏内存。框由悬浮窗（Tk 线程）去画，这里只给出结果：snapshot() 返回屏幕坐标的框。
+游戏窗口的客户区每次重新取：窗口化时拖动窗口、改大小都会马上跟着变（rect 记着这些框是按哪个客户区算的）。
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ class ShopWatcher:
         self._want: tuple | None = None  # (needs, 成品候选, 限时特惠候选)
         self._want_key = None
         self.marks: list[shopscan.Mark] = []  # 屏幕坐标
+        self.rect: tuple | None = None  # 这些框是按哪个游戏客户区 (x, y, 宽, 高) 算的
         self.version = 0
         self._last_seen = 0.0
         self._last_offers: tuple | None = None
@@ -59,6 +61,11 @@ class ShopWatcher:
         with self._lock:
             return self.version, list(self.marks)
 
+    def stale(self, rect: tuple | None) -> bool:
+        """有框、但游戏客户区已经不是算框时的那个了（窗口被拖动、改了大小、最小化）：框要先撤掉，等下一次读屏。"""
+        with self._lock:
+            return bool(self.marks) and tuple(rect or ()) != tuple(self.rect or ())
+
     def start(self) -> None:
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="shop-watch", daemon=True)
@@ -77,10 +84,11 @@ class ShopWatcher:
         hwnd = overlay.foreground_dota()
         return screencap.client_rect(hwnd) if hwnd else None
 
-    def _publish(self, marks: list) -> None:
+    def _publish(self, marks: list, rect: tuple | None = None) -> None:
         with self._lock:
-            if marks != self.marks:
-                self.marks = marks
+            rect = tuple(rect) if marks and rect else None
+            if marks != self.marks or rect != self.rect:
+                self.marks, self.rect = marks, rect
                 self.version += 1
 
     def _run(self) -> None:
@@ -103,9 +111,12 @@ class ShopWatcher:
             self._publish([])
             return INTERVAL_IDLE
         rect = self._foreground()
-        if not rect:
+        if not screencap.usable(rect):  # 不在前台、最小化，或者窗口化时被拖得太小
             self._publish([])
             return INTERVAL_IDLE
+        rect = tuple(rect)
+        if self.rect and rect != self.rect:
+            self._publish([])  # 窗口挪了或改了大小：旧框先撤掉，不留在原来的位置
         needs, names, limited, prefer = want
         now = self._clock()
         t0 = time.perf_counter()
@@ -123,7 +134,7 @@ class ShopWatcher:
         self._note(offers, planned, skipped, needs, rect, cost)
         x0, y0 = rect[0], rect[1]
         marks = [replace(m, rect=(m.rect[0] + x0, m.rect[1] + y0, m.rect[2], m.rect[3])) for m in planned]
-        self._publish(marks)
+        self._publish(marks, rect)
         return INTERVAL_OPEN
 
     def _note(self, offers: list, marks: list, skipped: list, needs: dict, rect: tuple, cost: float) -> None:

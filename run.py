@@ -18,8 +18,8 @@ import threading
 import time
 import traceback
 
-from midway import (__version__, advisor, config, diagnose, gamedata, gsi, overlay, paths, runlog, server, shopwatch,
-                    tujian)
+from midway import (__version__, advisor, config, diagnose, gamedata, gsi, metastats, overlay, paths, runlog, server,
+                    shopwatch, tujian)
 from midway.icons import IconStore
 from midway.progress import Progress
 from midway.watchlist import Watchlist
@@ -104,10 +104,16 @@ def main() -> int:
             tj = tujian.load(auto_fetch=False)
     else:
         tj = tujian.load(auto_fetch=True)
-    cat = advisor.Catalog(data, tj)
+    meta = metastats.load(log=print)  # 内置的选取率参考数据；读不到时不显示选取率，不影响其他功能
+    cat = advisor.Catalog(data, tj, meta)
     src = "游戏文件" if cat.pool_source == "game" else (f"图鉴 {tj.get('built')}" if tj else "无")
     print(f"物品 {len(data['items'])} 件；英雄商店池 {len(cat.heroes)} 名英雄（{src}）；" +
           (f"技能强化数值：图鉴 {tj.get('built')}" if tj else "无图鉴数据，强化建议不可用"))
+    info = meta.info()
+    if info:
+        st, cm = info["steam"], info["community"]
+        print(f"选取率参考：全服 {st['matches']:,} 局 / {st['players']:,} 人次（{st['to']}），"
+              f"社区难度 {cm['min_difficulty']}+ 胜利构筑 {cm['builds']:,} 条")
 
     if dota:
         path, changed = gsi.install_cfg(cfg["port"], cfg["token"], dota)
@@ -133,9 +139,11 @@ def main() -> int:
             chk = gsi.check_flag(newest.cmdline)
             print(f"Dota 2 正在运行，启动参数里有 {gsi.LAUNCH_FLAG}。" if chk["ok"] else
                   "[需要你操作] " + gsi.flag_hint(chk, "正在运行的 Dota 2 的启动参数") + "改好后重启 Dota 2。")
-    display = overlay.dota_display_mode()
-    if display == "fullscreen":
-        print("[提示] Dota 2 是「全屏」显示模式，悬浮图标会被挡住：设置 → 视频 → 显示模式 改成「无边框窗口」。")
+    display = overlay.display_mode()  # 游戏开着时看游戏窗口，没开时读 video.txt
+    if display:
+        note = overlay.display_note(display)
+        print(f"[提示] {note}" if note else
+              f"Dota 2 显示模式：{overlay.DISPLAY_NAMES.get(display, display)}（无边框窗口和窗口化都支持）。")
     if args.check:
         return 0
 
@@ -150,6 +158,7 @@ def main() -> int:
     }, progress=prog, watchlist=Watchlist(paths.WATCHLIST_JSON), cfg=cfg, save_cfg=config.save)
     app.launch = launch
     app.display_mode = display
+    app.display_detect = overlay.display_mode
     app.allow_lan = args.lan
     # 收不到游戏数据时自动查原因（看正在运行的 Dota 2），游戏装在别处时把 GSI 配置也写过去
     app.dota_dir = dota

@@ -12,6 +12,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from .metastats import MetaStats
+
 BAG_LOCS = ("inventory", "backpack", "stash")
 MAX_DEPTH = 4
 AUGMENT_PREFIX = "item_dark_carnival_affix_"
@@ -44,8 +46,10 @@ class Plan:
 
 
 class Catalog:
-    def __init__(self, gamedata: dict, tujian: dict | None = None):
+    def __init__(self, gamedata: dict, tujian: dict | None = None, meta_stats: MetaStats | None = None):
         self.items: dict = gamedata["items"]
+        # 大样本选取率参考（metastats.load()）；没有时各条目的 pick 为 None
+        self.meta = meta_stats if meta_stats is not None else MetaStats()
         self.game_heroes: dict = gamedata.get("heroes", {})
         self.shop: dict = gamedata.get("shop") or {}
         self.tujian = tujian
@@ -262,6 +266,11 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
     owned = Counter(dict(owned_key))
     hero = cat.heroes.get(hero_id) if hero_id else None
     pools = (hero.get("pools") or {}) if hero else {}
+    npc = hero["npc"] if hero else None
+
+    def pick(n: str) -> dict | None:  # 大样本选取率参考（该英雄的；没有时是全英雄的）
+        return cat.meta.item(npc, n)
+
     pool_antiques = list(pools.get("antiques") or [])
     pool_items = list(pools.get("items") or [])
     pool = set(pool_antiques) | set(pool_items)
@@ -310,7 +319,7 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
         in_pool = t in pool
         return {
             "name": t, "cn": cat.cn(t), "kind": cat.kind(t), "in_pool": in_pool, "relevant": t in relevant,
-            "watched": t in watch_set,
+            "watched": t in watch_set, "pick": pick(t),
             "price": cat.price(t), "remaining": plan.cost, "used_value": used_value,
             "progress": round(used_value / (used_value + plan.cost), 3) if used_value + plan.cost else 1.0,
             "scroll_total": sum(c.scroll for c in crafts),
@@ -335,6 +344,7 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
         entry = make_entry(t, plan)
         if t in pool_antiques:
             pool_view.append({"name": t, "cn": entry["cn"], "price": entry["price"], "watched": entry["watched"],
+                              "pick": entry["pick"],
                               "progress": entry["progress"] if entry["used_value"] else 0.0, "remaining": plan.cost})
         if not plan.used:
             continue
@@ -356,7 +366,7 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
     watch_entries = []
     for t in watch_key:
         if owned[t] > 0:
-            watch_entries.append({"name": t, "cn": cat.cn(t), "kind": cat.kind(t), "owned": True})
+            watch_entries.append({"name": t, "cn": cat.cn(t), "kind": cat.kind(t), "owned": True, "pick": pick(t)})
             continue
         plan = best_craft(cat, t, owned) or Plan(t, "buy", cat.price(t))
         e = make_entry(t, plan)
@@ -413,7 +423,7 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
         limited.append({"name": n, "cn": cat.cn(n), "base": base if n != base else None,
                         "base_cn": cat.cn(base) if n != base else None, "kind": cat.kind(n), "price": price,
                         "sale": int(round(price * (100 - disc) / 100)), "owned": owned[n] > 0,
-                        "in_pool": n in pool, "relevant": n in relevant, "watched": n in watch_set})
+                        "in_pool": n in pool, "relevant": n in relevant, "watched": n in watch_set, "pick": pick(n)})
 
     pool_view.sort(key=lambda p: (not p["watched"], -p["progress"], p["remaining"]))
     return {
@@ -425,8 +435,8 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
         "pool_antiques": pool_view,
         "pool_owned": pool_owned,
         "pool_items": [{"name": n, "cn": cat.cn(n), "price": cat.price(n), "owned": owned[n] > 0,
-                        "watched": n in watch_set} for n in pool_items],
-        "pool_souvenirs": {k: [{"name": n, "cn": cat.cn(n)} for n in pools.get(src) or []]
+                        "watched": n in watch_set, "pick": pick(n)} for n in pool_items],
+        "pool_souvenirs": {k: [{"name": n, "cn": cat.cn(n), "pick": cat.meta.souvenir(npc, n)} for n in pools.get(src) or []]
                            for k, src in (("main", "souvenirs"), ("flex", "flex_souvenirs"))},
         "limited": limited,
         "inventory_into": inventory_into,
@@ -450,8 +460,9 @@ def augment_advice(cat: Catalog, hero: dict | None, abilities: list[dict], bag: 
     for name in bag:
         if name.startswith(AUGMENT_PREFIX) or name == RANDOM_AUGMENT:
             owned.append({"name": name, "cn": cat.cn(name) if name != RANDOM_AUGMENT else "随机强化"})
+    generic = [dict(g, pick=cat.meta.generic_augment(g["id"])) for g in cat.generic_augments]
     if not hero:
-        return {"tiers": cat.aug_tiers, "abilities": [], "generic": cat.generic_augments, "owned": owned, "focus": []}
+        return {"tiers": cat.aug_tiers, "abilities": [], "generic": generic, "owned": owned, "focus": []}
     levels = _ability_level_map(abilities)
     groups = []
     for i, ab in enumerate(hero.get("abilities", [])):
@@ -460,12 +471,13 @@ def augment_advice(cat: Catalog, hero: dict | None, abilities: list[dict], bag: 
             continue
         groups.append({"id": ab["id"], "cn": ab.get("cn") or ab["id"], "ultimate": ab.get("ultimate", False),
                        "innate": ab.get("innate", False), "level": levels.get(ab["id"]), "order": i,
-                       "augments": [{"id": a["id"], "rows": a["rows"]} for a in augs]})
+                       "augments": [{"id": a["id"], "rows": a["rows"], "pick": cat.meta.augment(hero["npc"], a["id"])}
+                                    for a in augs]})
     known = any(g["level"] is not None for g in groups)
     if known:
         groups.sort(key=lambda g: (-(g["level"] or 0), g["order"]))
     focus = [g["cn"] for g in groups if (g["level"] or 0) > 0][:2] if known else []
-    return {"tiers": cat.aug_tiers, "abilities": groups, "generic": cat.generic_augments, "owned": owned, "focus": focus}
+    return {"tiers": cat.aug_tiers, "abilities": groups, "generic": generic, "owned": owned, "focus": focus}
 
 
 def _limited_view(cat: Catalog, rows: list[dict], gold) -> dict:
@@ -515,7 +527,9 @@ def analyze(cat: Catalog, state: dict, watch: list[str] | tuple = ()) -> dict:
     return {
         "hero": {"npc": state.get("hero_name"), "id": hero["id"] if hero else None,
                  "cn": cat.hero_display(state.get("hero_name")), "level": state.get("hero_level"),
-                 "known_pool": bool(hero)} if state.get("hero_name") else None,
+                 "known_pool": bool(hero), "meta": cat.meta.hero(state.get("hero_name"))}
+        if state.get("hero_name") else None,
+        "meta_stats_info": cat.meta.info(),
         "gold": gold,
         "inventory": inventory,
         "watch": watched,

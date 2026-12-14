@@ -1,7 +1,10 @@
 """截取屏幕上的一块画面（GDI BitBlt），只用 ctypes。
 
-截到的是屏幕上正在显示的内容，和按 PrintScreen 一样；不读游戏内存。Dota 2 要用「无边框窗口」或「窗口」模式，
-独占全屏时截到的可能是黑的（悬浮窗本来也要求无边框窗口）。非 Windows 平台上函数都返回 None。
+截到的是屏幕上正在显示的内容，和按 PrintScreen 一样；不读游戏内存。Dota 2 用「无边框窗口」或「窗口化」都可以，
+独占全屏时截到的可能是黑的（悬浮窗也盖不上去）。非 Windows 平台上函数都返回 None。
+
+坐标全部是屏幕物理像素（overlay.set_dpi_aware 开了按显示器的 DPI 感知）。窗口化时只截客户区（游戏画面），
+不含标题栏和边框；客户区左上角可以在副屏的负坐标上，也可以有一部分拖出了屏幕。
 """
 from __future__ import annotations
 
@@ -12,6 +15,8 @@ from .shopscan import Image
 
 IS_WIN = sys.platform == "win32"
 SRCCOPY = 0x00CC0020
+MIN_W, MIN_H = 640, 360  # 游戏画面比这还小时商店图标太小，不读屏
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 BI_RGB, DIB_RGB_COLORS = 0, 0
 
 if IS_WIN:
@@ -39,6 +44,8 @@ if IS_WIN:
     _user32.ClientToScreen.restype = wintypes.BOOL
     _user32.IsIconic.argtypes = [wintypes.HWND]
     _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
     _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     _gdi32.CreateCompatibleDC.restype = wintypes.HDC
     _gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.POINTER(_BITMAPINFO), wintypes.UINT,
@@ -57,7 +64,8 @@ if IS_WIN:
 
 
 def client_rect(hwnd: int | None) -> tuple[int, int, int, int] | None:
-    """窗口客户区（游戏画面）在屏幕上的位置和大小：(x, y, 宽, 高)。窗口最小化或拿不到时返回 None。"""
+    """窗口客户区（游戏画面，不含窗口化时的标题栏和边框）在屏幕上的位置和大小：(x, y, 宽, 高)，物理像素。
+    窗口最小化或拿不到时返回 None。"""
     if not (IS_WIN and hwnd) or _user32.IsIconic(hwnd):
         return None
     r = wintypes.RECT()
@@ -107,15 +115,47 @@ def grab(x: int, y: int, w: int, h: int, ox: int | None = None, oy: int | None =
     return Image(w, h, data, "bgra", x if ox is None else ox, y if oy is None else oy)
 
 
-def window_grabber(rect: tuple[int, int, int, int]):
-    """返回 grab(x, y, w, h)：按游戏窗口坐标截图（超出窗口的部分裁掉），给 shopscan.Scanner 用。"""
+def usable(rect: tuple[int, int, int, int] | None) -> bool:
+    """游戏画面够不够大，值得读商店（窗口化时可能被拖得很小）。"""
+    return bool(rect) and rect[2] >= MIN_W and rect[3] >= MIN_H
+
+
+def virtual_screen() -> tuple[int, int, int, int] | None:
+    """所有显示器拼起来的范围 (x, y, 宽, 高)；副屏在主屏左边或上面时 x、y 是负数。"""
+    if not IS_WIN:
+        return None
+    w, h = _user32.GetSystemMetrics(SM_CXVIRTUALSCREEN), _user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    if w <= 0 or h <= 0:
+        return None
+    return _user32.GetSystemMetrics(SM_XVIRTUALSCREEN), _user32.GetSystemMetrics(SM_YVIRTUALSCREEN), w, h
+
+
+def clip_region(x: float, y: float, w: float, h: float, rect: tuple, screen: tuple | None = None):
+    """游戏窗口坐标里的一块 (x, y, w, h)，裁到窗口客户区 rect（屏幕坐标）以内，再裁到所有显示器的范围 screen 以内
+    （窗口被拖出屏幕边缘的部分截不到）。返回 (屏幕 x, 屏幕 y, 宽, 高, 窗口 x, 窗口 y)，没有交集时返回 None。
+    裁掉左边、上边时窗口坐标跟着挪，截到的图仍然按窗口坐标对齐，框不会画歪。"""
     rx, ry, rw, rh = rect
+    x0, y0 = max(0, int(x)), max(0, int(y))
+    x1, y1 = min(rw, int(x) + int(w)), min(rh, int(y) + int(h))
+    if screen:
+        sx, sy, sw, sh = screen
+        x0, y0 = max(x0, sx - rx), max(y0, sy - ry)
+        x1, y1 = min(x1, sx + sw - rx), min(y1, sy + sh - ry)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return rx + x0, ry + y0, x1 - x0, y1 - y0, x0, y0
+
+
+def window_grabber(rect: tuple[int, int, int, int], screen: tuple | None = None, grab_fn=None):
+    """返回 grab(x, y, w, h)：按游戏窗口坐标截图（超出窗口、超出屏幕的部分裁掉），给 shopscan.Scanner 用。"""
+    screen = screen or virtual_screen()
+    grab_fn = grab_fn or grab
 
     def g(x: int, y: int, w: int, h: int) -> Image | None:
-        x0, y0 = max(0, int(x)), max(0, int(y))
-        x1, y1 = min(rw, int(x) + int(w)), min(rh, int(y) + int(h))
-        if x1 <= x0 or y1 <= y0:
+        r = clip_region(x, y, w, h, rect, screen)
+        if r is None:
             return None
-        return grab(rx + x0, ry + y0, x1 - x0, y1 - y0, ox=x0, oy=y0)
+        sx, sy, cw, ch, ox, oy = r
+        return grab_fn(sx, sy, cw, ch, ox=ox, oy=oy)
 
     return g

@@ -25,6 +25,7 @@ NAME = "MidwayHelper"
 PYINSTALLER = "pyinstaller>=6.10,<7"
 # 用户在程序文件夹里运行过以后会生成这些，压缩包里不能带（有令牌、Steam 账号等）
 PRIVATE = ("data", "logs")
+META_STATS = os.path.join(ROOT, "midway", "meta_stats.json")
 
 GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
 
@@ -32,7 +33,7 @@ GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
 2. Windows 可能提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。
    这个程序没有数字签名，所以会这样提示。
 3. Steam 库 → 右键 Dota 2 →「属性」→「启动选项」，在已有内容后面加上 -gamestateintegration。
-4. Dota 2 设置 → 视频 → 显示模式 选「无边框窗口」（全屏模式下悬浮窗会被挡住）。
+4. Dota 2 设置 → 视频 → 显示模式 选「无边框窗口」或「窗口化」都可以（只有独占全屏会挡住悬浮窗）。
 5. 第一次启动会从本机游戏文件提取数据，并在 Dota 2 目录里写入 GSI 配置文件。
    之后重启一次 Dota 2，进入迷乱奇境，屏幕边上的圆标就会自动刷新。
 
@@ -65,10 +66,14 @@ def venv_python() -> str:
 
 
 def build(py: str) -> str:
+    if not os.path.isfile(META_STATS):
+        raise SystemExit(f"缺少 {META_STATS}（选取率参考数据），先运行 tools/build_meta_stats.py 生成。")
     print("打包中（约一分钟）…")
     subprocess.check_call([
         py, "-m", "PyInstaller", "--noconfirm", "--clean", "--console", "--name", NAME,
         "--add-data", f"{os.path.join(ROOT, 'web')}{os.pathsep}web",
+        # 选取率参考数据（paths.META_STATS_JSON 在打包资源的 midway/ 下面找它）
+        "--add-data", f"{META_STATS}{os.pathsep}midway",
         "--hidden-import", "midway.floater",  # 悬浮窗是在函数里按需导入的
         "--distpath", DIST, "--workpath", os.path.join(BUILD, "pyinstaller"), "--specpath", BUILD,
         os.path.join(ROOT, "run.py"),

@@ -215,8 +215,8 @@ class GameRulesTest(unittest.TestCase):
         self.assertEqual((hy["id"], hy["cn"]), ("hero_y", "游戏英雄乙"))
         self.assertEqual(self.cat.pool_source, "game")
         adv = advisor.analyze(self.cat, state(hero="npc_dota_hero_x"))
-        self.assertEqual(adv["pool_souvenirs"], {"main": [{"name": "item_relic_a", "cn": "纪念品甲"}],
-                                                 "flex": [{"name": "item_relic_b", "cn": "纪念品乙"}]})
+        self.assertEqual(adv["pool_souvenirs"], {"main": [{"name": "item_relic_a", "cn": "纪念品甲", "pick": None}],
+                                                 "flex": [{"name": "item_relic_b", "cn": "纪念品乙", "pick": None}]})
 
     def test_mode_items_from_game_pools_without_tujian(self):
         cat = advisor.Catalog(game_rules_data(), None)

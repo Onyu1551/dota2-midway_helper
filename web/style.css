@@ -48,6 +48,14 @@ main { padding: 6px; display: flex; flex-direction: column; gap: 6px; }
 .badge.antique { color: var(--antique); border-color: #5c4526; }
 .badge.pool { color: var(--ok); border-color: #2c5a43; }
 .badge.other { color: var(--dim); }
+/* 选取率参考：通关 = 全服通关局选取率，难5+ = 社区高难胜利构筑选取率 */
+.badge.pick { color: #8fb3d6; border-color: #2c4258; cursor: help; white-space: nowrap; }
+.badge.pick.hot { color: var(--info); border-color: #3a6690; }
+.badge.pick.low { opacity: .6; }
+.badge.pick.global { border-style: dashed; }
+.aug-row .badge.pick { margin-left: 4px; align-self: center; }
+.chip-wrap .badge.pick { margin-left: 3px; }
+.hero-meta { color: var(--dim); font-size: 12px; cursor: help; white-space: nowrap; }
 .price { color: var(--gold); }
 .yes { color: var(--ok); }
 .no { color: var(--bad); }

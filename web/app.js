@@ -30,6 +30,41 @@ document.querySelectorAll('.card h2').forEach(h => {
   });
 });
 
+// ---------- 选取率参考（内置的大样本统计，见 midway/metastats.py）----------
+const pctText = v => `${v >= 10 || v === 0 ? Math.round(v) : Number(v).toFixed(1)}%`;
+function pickBadge(p) {
+  if (!p) return '';
+  const info = (last && last.meta_stats_info) || {};
+  const st = info.steam || {}, cm = info.community || {};
+  const hero = last && last.hero ? last.hero.cn : '本英雄';
+  const low = p.low_sample ? '，样本较少，仅供参考' : '';
+  let text, title, pct;
+  if ('n5_pct' in p) {
+    pct = p.n5_pct;
+    text = `难5+ ${pctText(pct)}`;
+    const src = `社区 ${fmt(cm.builds)} 局难度 ${cm.min_difficulty ?? 5}+ 胜利构筑（${cm.source || 'Midway of Madness'}）`;
+    title = p.scope === 'hero'
+      ? `${src}中${hero}的选取率 ${pct}%（${fmt(p.n)}/${fmt(p.hero_n)} 条构筑${low}）`
+      : `${src}中全英雄的选取率 ${pct}%（${fmt(p.n)}/${fmt(p.sample)} 条；本英雄没有社区构筑）`;
+  } else {
+    pct = p.win_pct;
+    text = `通关 ${pctText(pct)}`;
+    const src = `${fmt(st.matches)} 局全服样本`;
+    title = p.scope === 'hero'
+      ? `${src}中${hero}通关局选取率 ${pct}%，全对局 ${p.all_pct}%（该英雄样本 ${fmt(p.hero_n)} 人次，带它的 ${fmt(p.n)} 人次${low}）`
+      : `${src}中本英雄没有它的记录，这是全英雄${p.basis === 'pool' ? '（商店池里有它的英雄）' : ''}的通关局选取率 ${pct}%，全对局 ${p.all_pct}%（${fmt(p.n)}/${fmt(p.sample)} 人次）`;
+  }
+  const cls = ['badge pick', pct >= 30 && 'hot', (pct === 0 || p.low_sample) && 'low', p.scope !== 'hero' && 'global'].filter(Boolean).join(' ');
+  return `<span class="${cls}" title="${esc(title)}">${esc(text)}</span>`;
+}
+function heroMeta(adv) {
+  const m = adv.hero && adv.hero.meta, st = ((adv.meta_stats_info || {}).steam) || {};
+  if (!m) return '';
+  const title = `${fmt(st.matches)} 局全服样本（${st.to || ''}）：${adv.hero.cn}出场 ${fmt(m.n)} 人次，占全部人次 ${m.share}%（${m.match_rate}% 的对局里有他），通关率 ${m.clear}%`
+    + (m.n5 ? `；社区难度 5+ 胜利构筑 ${fmt(m.n5)} 条` : '') + (m.low_sample ? '。样本较少，仅供参考' : '');
+  return `<span title="${esc(title)}">出场 ${pctText(m.share)} · 通关 ${pctText(m.clear)}</span>`;
+}
+
 // ---------- 小部件 ----------
 const ACH_BADGE = '<span class="badge ach" title="还没打造过，做出来「打造古董」成就 +1">成就+1</span>';
 
@@ -37,6 +72,7 @@ function badges(e) {
   let s = '';
   if (e.kind === 'antique') s += '<span class="badge antique">古董</span>';
   if (e.ach_new) s += ACH_BADGE;
+  s += pickBadge(e.pick);
   if (e.in_pool) s += '<span class="badge pool">本英雄池</span>';
   else if (e.leads_to && e.leads_to.length) s += `<span class="badge pool">可升级为 ${e.leads_to.map(t => esc(t.cn)).join('、')}</span>`;
   else if (last && last.hero && last.hero.known_pool && e.kind === 'antique') s += '<span class="badge other">不在本英雄池</span>';
@@ -251,12 +287,12 @@ function renderAug(adv) {
     html += `<div class="tiers-legend">数值依次为 ${esc((a.tiers || []).join(' / '))}</div>`;
     html += a.abilities.map(g => `<div class="ab">
         <div class="ab-head">${esc(g.cn)}${g.level != null ? `<span class="lv">Lv${g.level}</span>` : ''}${g.ultimate ? ' <span class="badge">大招</span>' : ''}${g.innate ? ' <span class="badge">先天</span>' : ''}</div>
-        ${g.augments.map(au => au.rows.map(r => `<div class="aug-row"><span class="label">${esc(r.label)}</span><span>${esc(tierText(r.tiers))}</span></div>`).join('')).join('<div style="height:3px"></div>')}
+        ${g.augments.map(au => au.rows.map((r, i) => `<div class="aug-row"><span class="label">${esc(r.label)}</span><span>${esc(tierText(r.tiers))}</span>${i === 0 ? pickBadge(au.pick) : ''}</div>`).join('')).join('<div style="height:3px"></div>')}
       </div>`).join('');
   }
   if (a.generic && a.generic.length) {
     html += `<details><summary>物品强化（任何英雄通用）</summary>${a.generic.map(g => `<div class="entry">
-        <div class="title"><span class="name">${esc(g.cn)}</span></div>
+        <div class="title"><span class="name">${esc(g.cn)}</span>${pickBadge(g.pick)}</div>
         <div class="sub">${esc(g.desc)}</div>
         ${g.rows.map(r => `<div class="aug-row"><span class="label">${esc(r.label)}</span><span>${esc(tierText(r.tiers))}</span></div>`).join('')}
       </div>`).join('')}</details>`;
@@ -282,10 +318,10 @@ function renderPool(adv) {
   }
   html += '<div class="sub">古董（关注的在前，其余按进度排序）</div>';
   html += adv.pool_antiques.map(p => `<div class="entry"><div class="title">${starBtn(p.name, p.watched)}<span class="name">${itemName(p.name, p.cn)}</span>
-      ${p.ach_new ? ACH_BADGE : ''}<span class="price">${fmt(p.price)}</span>${progressBar(p.progress)}</div></div>`).join('');
+      ${p.ach_new ? ACH_BADGE : ''}${pickBadge(p.pick)}<span class="price">${fmt(p.price)}</span>${progressBar(p.progress)}</div></div>`).join('');
   if (adv.pool_items.length) {
     html += `<div class="sub" style="margin-top:6px">成品装备</div><div class="chips">${adv.pool_items.map(p =>
-      `<span class="chip-wrap">${starBtn(p.name, p.watched)}${itemChip(p.name, `${p.cn} ${fmt(p.price)}`, p.owned ? 'have' : '')}</span>`).join('')}</div>`;
+      `<span class="chip-wrap">${starBtn(p.name, p.watched)}${itemChip(p.name, `${p.cn} ${fmt(p.price)}`, p.owned ? 'have' : '')}${pickBadge(p.pick)}</span>`).join('')}</div>`;
   }
   return html;
 }
@@ -312,7 +348,7 @@ function renderLimited(adv) {
   const elig = r => r.eligible == null ? '' : (r.eligible ? '<span class="yes">当前金钱下可能出现</span>' : '<span class="dim">超出当前金钱范围</span>');
   const tags = r => [r.watched && '<span class="badge star">关注</span>', r.in_pool && '<span class="badge pool">本英雄池</span>',
     !r.in_pool && r.relevant && '<span class="badge pool">用得上</span>', r.owned && '<span class="badge">已拥有</span>',
-    r.base && `<span class="badge antique">本英雄刷出的是它（原为 ${esc(r.base_cn)}）</span>`].filter(Boolean).join('');
+    r.base && `<span class="badge antique">本英雄刷出的是它（原为 ${esc(r.base_cn)}）</span>`, pickBadge(r.pick)].filter(Boolean).join('');
   const main = items.filter(key), rest = items.filter(r => !key(r));
   html += main.map(r => `<div class="entry"><div class="title"><span class="name">${itemName(r.name, r.cn)}</span>${tags(r)}
       <span class="price">${fmt(r.sale)}</span><s class="dim">${fmt(r.price)}</s>${elig(r)}</div></div>`).join('');
@@ -331,7 +367,7 @@ function renderSouv(adv) {
   const one = s => {
     const st = (itemInfo.get(s.name) || {}).stats || {};
     const txt = (st.abilities || []).map(a => richText(a.text)).join('<br>');
-    return `<div class="entry"><div class="title"><span class="name">${itemName(s.name, s.cn)}</span></div>${txt ? `<div class="sub souv">${txt}</div>` : ''}</div>`;
+    return `<div class="entry"><div class="title"><span class="name">${itemName(s.name, s.cn)}</span>${pickBadge(s.pick)}</div>${txt ? `<div class="sub souv">${txt}</div>` : ''}</div>`;
   };
   let html = '<div class="sub dim">纪念品是到时候三选一，游戏不会把选项发给助手，这里列出本英雄能出现的全部纪念品方便对照。</div>';
   html += `<div class="sub">主池（${S.main.length}）</div>` + S.main.map(one).join('');
@@ -442,6 +478,7 @@ function render(adv) {
     ? `${adv.hero.cn}${adv.hero.level ? ' Lv' + adv.hero.level : ''}`
     : (st.mode === 'manual' ? '手动模式（未选英雄）' : '等待游戏数据…');
   $('#gold').textContent = adv.gold != null ? `${fmt(adv.gold)} 金` : '';
+  $('#hero-meta').innerHTML = heroMeta(adv);
   $('#notes').innerHTML = (st.notes || []).map(n => `<div class="note">${esc(n)}</div>`).join('');
 
   $('#sec-watch .body').innerHTML = renderWatch(adv);
@@ -465,7 +502,17 @@ function render(adv) {
     (adv.pool_source === 'game'
       ? `英雄商店池、纪念品池、限时特惠和商店规则来自本机游戏文件${tj ? '；技能强化数值来自' + tj : ''}。`
       : (tj ? `英雄商店池与强化数值来自${tj}。` : '')) +
-    '商店刷新是随机的，这里按配方和价格给出路线，不代表一定能刷到。';
+    '商店刷新是随机的，这里按配方和价格给出路线，不代表一定能刷到。' + metaFoot(adv.meta_stats_info);
+}
+
+// 页面底部「数据来源」里的选取率口径
+function metaFoot(info) {
+  if (!info) return '';
+  const st = info.steam || {}, cm = info.community || {};
+  const range = st.from && st.to && st.from !== st.to ? `${st.from} ~ ${st.to}` : (st.to || info.sampled || '?');
+  return `<br>选取率参考（静态数据，随助手发布）：「通关」= Steam 全服连续 ${fmt(st.matches)} 局 / ${fmt(st.players)} 人次（不分难度，通关率 ${st.clear_rate ?? '?'}%，${esc(range)} 采集）`
+    + `里该英雄通关局结算时 6 个装备槽带它的比例；「难5+」= 社区 ${esc(cm.source || 'Midway of Madness')} ${fmt(cm.builds)} 局难度 ${cm.min_difficulty ?? 5}+ 胜利构筑`
+    + `（${fmt(cm.heroes)} 位英雄，${esc(cm.as_of || '?')}）里该英雄的纪念品、强化选取率。只反映当时多数玩家的选择，不代表一定最强。`;
 }
 
 setInterval(() => {
@@ -563,7 +610,7 @@ $('#btn-pin').addEventListener('click', async () => {
     const j = await r.json();
     if (j.windows > 0) {
       pinned = !pinned; $('#btn-pin').classList.toggle('on', pinned);
-      toast(pinned ? '已置顶（游戏需为无边框窗口模式）' : '已取消置顶');
+      toast(pinned ? '已置顶（游戏用无边框窗口或窗口化都可以，独占全屏会挡住）' : '已取消置顶');
     } else {
       toast(j.error === 'only local' ? '只能在运行助手的电脑上置顶' : '没找到助手窗口');
     }

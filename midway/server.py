@@ -20,6 +20,7 @@ from .watchlist import Watchlist
 
 GSI_STALE_SEC = 15
 DIAG_INTERVAL = 10  # 还没收到游戏数据时，每隔几秒查一次原因
+DISPLAY_INTERVAL = 10  # 每隔几秒重新看一次 Dota 2 的显示模式（玩家可能在游戏里改了）
 BAD_TOKEN_NOTE_SEC = 60
 MAX_GSI_BODY = 2 * 1024 * 1024
 MAX_API_BODY = 64 * 1024
@@ -55,7 +56,9 @@ class App:
         self._raw_saved_at = 0.0
         self._last_shape = None
         self.launch = []
-        self.display_mode: str | None = None
+        self.display_mode: str | None = None  # borderless / windowed / fullscreen（overlay.DISPLAY_NAMES）
+        self.display_detect = None  # 由 run.py 设成 overlay.display_mode；测试里不设，免得读到真实的游戏窗口
+        self._display_at = 0.0
         self.allow_lan = False  # --lan 时允许用局域网 IP 访问
         self.icons = None  # IconStore，由 run.py 设置
         self.shop_watch = None  # 商店读屏（shopwatch.ShopWatcher），开悬浮窗时由 run.py 设置
@@ -146,6 +149,22 @@ class App:
             return res
         finally:
             self._diag_lock.release()
+
+    def refresh_display_mode(self, force: bool = False) -> str | None:
+        """重新看一次显示模式（无边框窗口、窗口化都正常；只有独占全屏要提示），变了就推送。"""
+        now = time.time()
+        if not self.display_detect or (not force and now - self._display_at < DISPLAY_INTERVAL):
+            return self.display_mode
+        self._display_at = now
+        mode = self.display_detect()
+        if mode and mode != self.display_mode:
+            old, self.display_mode = self.display_mode, mode
+            if old:
+                self.log(f"Dota 2 显示模式变成了「{overlay.DISPLAY_NAMES.get(mode, mode)}」。")
+            with self.lock:
+                self.version += 1
+            self.broadcast(force=True)
+        return self.display_mode
 
     # ---- 本地配置 / 关注 / 设置 ----
     def update_config(self, section: str, **kw) -> dict:
@@ -305,8 +324,9 @@ class App:
                 notes.append(f"已 {int(age)} 秒没收到游戏数据（游戏可能已关闭或在主菜单）。")
             elif not state.get("hero_name"):
                 notes.append("已连上游戏，但当前没有英雄数据（主菜单 / 选英雄阶段 / 观战时属正常）。")
-        if self.display_mode == "fullscreen":
-            notes.append("Dota 2 现在是「全屏」显示模式，助手窗口会被游戏挡住：设置 → 视频 → 显示模式 改成「无边框窗口」。")
+        display_note = overlay.display_note(self.display_mode)  # 无边框窗口、窗口化都支持，只有独占全屏提示
+        if display_note:
+            notes.append(display_note)
         if not self.cat.tujian:
             notes.append("缺少图鉴数据：强化建议不可用" + ("" if self.cat.heroes else "，古董按全部列出")
                          + "（运行 python run.py --update-tujian 获取）。")
@@ -321,6 +341,7 @@ class App:
             "notes": notes,
             "meta": self.meta,
         }
+        out["status"]["display_mode"] = self.display_mode
         out["manual"] = self.manual
         out["settings"] = dict(self.floater_settings(), hotkeys=dict(self.hotkeys))
         if self.progress:
@@ -373,6 +394,10 @@ class App:
             if conn != last_conn:
                 last_conn = conn
                 self.broadcast(force=True)
+            try:
+                self.refresh_display_mode()
+            except Exception:  # noqa: BLE001 - 看不出显示模式时沿用上次的结果
+                pass
             try:
                 self.run_diagnosis()
             except Exception as e:  # noqa: BLE001 - 诊断出错不能影响服务

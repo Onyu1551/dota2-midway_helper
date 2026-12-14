@@ -3,7 +3,8 @@
 只读屏幕上的像素（和截图一样），不读游戏内存，也不改游戏文件；只用标准库。
 这个文件只有识别逻辑，可以拿图片直接测试；截屏在 screencap.py，后台线程在 shopwatch.py，画框在 floater.py。
 
-商店界面按 1080 像素高设计，换分辨率时整体按「窗口高度 / 1080」缩放。下面的布局常量都是 1080 高度下的
+商店界面按 1080 像素高设计，换分辨率时整体按「窗口高度 / 1080」缩放（窗口化时是客户区高度，不含标题栏）。
+窗口比 16:9 窄很多时（拉窄、拉高的窗口化），按高度缩放找不到商店时再按「宽度 / 1920」试一次（见 ui_scales）。下面的布局常量都是 1080 高度下的
 像素，按实测截图量出：
   - 每栏一件商品，顶部是成品的大图标；下面一行一行列出它的配件，每行左边是配件图标。
   - 配件带强化时那一行会变高，所以配件图标的纵向位置逐栏去找；栏的横向位置也是找出来的，不假设有几栏。
@@ -49,6 +50,15 @@ SAT_REF_MIN = 0.12  # 原图标本身就接近灰色时（彩度 / 亮度低于�
 ACT_MIN = 24  # 活动度阈值：相邻采样行平均亮度差（R+2G+B，0~1020）；整屏偏暗时按对比度往下调，最低 ACT_FLOOR
 ACT_FLOOR = 6
 FULL_EVERY = 1.5  # 没找到商店时，全宽搜索的最短间隔（秒）
+NARROW = 16 / 9 * 0.95  # 宽高比低于这个时，另外按宽度缩放试一次
+
+
+def ui_scales(W: int, H: int) -> list[float]:
+    """游戏界面相对 1080 高度的缩放比例，按可能性排：先按高度；窗口明显比 16:9 窄时再按宽度。"""
+    out = [H / 1080.0]
+    if H and W / H < NARROW:
+        out.append(W / 1920.0)
+    return out
 
 
 # ---------------------------------------------------------------- 图像
@@ -402,6 +412,7 @@ class Scanner:
     def __init__(self, templates: Templates):
         self.t = templates
         self.size: tuple | None = None
+        self.scale: float | None = None  # 上次找到商店时用的缩放比例
         self.cols: list[tuple] = []  # 上次找到的成品图标位置
         self.rows: dict[tuple, list] = {}  # (成品名, 栏) → 配件行
         self.prefer: frozenset = frozenset()
@@ -416,12 +427,15 @@ class Scanner:
         limited：限时特惠可能是哪些物品（空的时候不找限时特惠）；
         prefer：图标一模一样的几件物品（比如活动版和原版的静谧之鞋）分不出来时，优先认成这些（关注的和缺的）。"""
         if self.size != (W, H):
-            self.size = (W, H)
+            # 换了分辨率、或者窗口化时改了窗口大小：记住的位置全部作废，马上重新全宽搜索
+            self.size, self.scale = (W, H), None
             self.reset()
+            self._last_full = -1e9
         prefer = frozenset(prefer)
         if prefer != self.prefer:
             self.prefer, self.rows = prefer, {}
-        s = H / 1080.0
+        scales = ui_scales(W, H)
+        s = self.scale or scales[0]
         if self.cols:
             # 隔一会儿顺便看看记住的栏两边还有没有栏：第一次全宽搜索时，被鼠标悬停的说明挡住的那栏就漏掉了
             sides = now - self._last_probe >= FULL_EVERY and len(self.cols) < MAX_COLS
@@ -436,8 +450,13 @@ class Scanner:
         if now - self._last_full < FULL_EVERY:
             return []
         self._last_full = self._last_probe = now
-        offers = self._full_search(grab, W, s, names)
+        offers = []
+        for s in scales:
+            offers = self._full_search(grab, W, s, names)
+            if offers:
+                break
         self.cols = [o.rect for o in offers]
+        self.scale = s if offers else None
         if offers:
             img = self._grab_columns(grab, s, self.cols, bool(limited))
             if img is not None:

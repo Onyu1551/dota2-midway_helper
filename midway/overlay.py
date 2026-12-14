@@ -1,7 +1,7 @@
 """窗口相关的 Windows 小工具：打开详情小窗、置顶、悬浮窗样式、显示器工作区、Dota 2 显示模式检测。
 
-窗口要盖在游戏上面，Dota 2 需要使用「无边框窗口」显示模式；独占全屏下任何窗口都无法盖在游戏上面。
-非 Windows 平台上这些函数安全地什么都不做。
+Dota 2 用「无边框窗口」或「窗口化」（带标题栏和边框的普通窗口）时，悬浮窗和商店框都能盖在游戏上面；
+只有「独占全屏」下任何窗口都盖不上去。非 Windows 平台上这些函数安全地什么都不做。
 """
 from __future__ import annotations
 
@@ -51,6 +51,12 @@ if IS_WIN:
     _user32.GetWindowRect.restype = wintypes.BOOL
     _user32.IsWindowVisible.argtypes = [wintypes.HWND]
     _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _kernel32 = ctypes.windll.kernel32
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -61,7 +67,11 @@ if IS_WIN:
 
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0010, 0x0020
-GWL_EXSTYLE = -20
+GWL_EXSTYLE, GWL_STYLE = -20, -16
+WS_CAPTION = 0x00C00000  # 标题栏（WS_BORDER | WS_DLGFRAME）
+QUNS_RUNNING_D3D_FULL_SCREEN = 3  # SHQueryUserNotificationState：有程序在独占全屏运行
+# Dota 2 的三种显示模式；「无边框窗口」和「窗口化」都支持，只有独占全屏盖不上去
+DISPLAY_NAMES = {"borderless": "无边框窗口", "windowed": "窗口化", "fullscreen": "独占全屏"}
 WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x8, 0x80, 0x40000, 0x08000000
 WS_EX_TRANSPARENT, WS_EX_LAYERED, LWA_COLORKEY, LWA_ALPHA = 0x20, 0x80000, 0x1, 0x2
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -124,16 +134,26 @@ def set_topmost(on: bool, title: str = WINDOW_TITLE) -> int:
 # ---------------------------------------------------------------- 悬浮窗
 
 def set_dpi_aware() -> None:
-    """开启 DPI 感知，避免高缩放（如 4K 150%）下悬浮窗被系统拉伸发糊。必须在创建 Tk 窗口前调用。"""
+    """开启按显示器的 DPI 感知（Per-Monitor V2）。必须在创建 Tk 窗口前调用。
+    这样窗口坐标、游戏客户区、截屏全部是真实的物理像素：窗口化的游戏放在缩放比例不同的副屏上时，
+    系统不会把坐标按主屏缩放「虚拟化」，商店框不会画歪，悬浮窗也不会被拉伸发糊。老系统依次退回到旧的接口。"""
     if not IS_WIN:
         return
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+        if _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return
     except (AttributeError, OSError):
+        pass
+    for level in (2, 1):  # PROCESS_PER_MONITOR_DPI_AWARE、PROCESS_SYSTEM_DPI_AWARE
         try:
-            _user32.SetProcessDPIAware()
+            if ctypes.windll.shcore.SetProcessDpiAwareness(level) == 0:
+                return
         except (AttributeError, OSError):
-            pass
+            break
+    try:
+        _user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
 
 
 def root_hwnd(widget) -> int | None:
@@ -209,6 +229,37 @@ def foreground_dota() -> int | None:
     return fg if fg and _is_dota_process(fg) else None
 
 
+def window_title(hwnd: int | None) -> str:
+    if not (IS_WIN and hwnd):
+        return ""
+    n = _user32.GetWindowTextLengthW(hwnd)
+    if n <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n + 1)
+    _user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
+def find_dota_window() -> int | None:
+    """Dota 2 的游戏主窗口（不管在不在前台）。先按标题找，找不到时（标题带了别的字样）在可见的顶层窗口里按进程名找。"""
+    if not IS_WIN:
+        return None
+    hwnd = _user32.FindWindowW(None, DOTA_WINDOW_TITLE)
+    if hwnd and _is_dota_process(hwnd):
+        return hwnd
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        if _user32.IsWindowVisible(h) and _is_dota_process(h) and window_title(h):
+            found.append(h)
+            return False
+        return True
+
+    _user32.EnumWindows(cb, 0)
+    return found[0] if found else None
+
+
 def make_frame_window(hwnd: int | None, key_rgb: tuple[int, int, int]) -> None:
     """商店框的小窗：和悬浮圆标完全一样的置顶、不抢焦点、不进任务栏的抠色透明窗口（悬浮圆标在游戏上面看得见）。
     key_rgb 这个颜色的像素完全透明，鼠标点在透明处直接落到游戏上；只有框线本身挡鼠标。
@@ -267,14 +318,16 @@ def z_above(a: int | None, b: int | None) -> bool | None:
 
 def dota_state() -> tuple[bool, bool]:
     """(Dota 2 在运行, Dota 2 在前台)。按进程名 dota2.exe 判断前台窗口；
-    认不出游戏窗口时返回「没在运行」，调用方就不会因此隐藏悬浮窗。"""
+    认不出游戏窗口时返回「没在运行」，调用方就不会因此隐藏悬浮窗。
+    前台是助手自己的详情小窗（标题含「迷乱奇境助手」）时也算在前台：窗口化游戏旁边并排开着详情页、
+    点过去看一眼时，悬浮窗不会跟着消失又出现。"""
     if not IS_WIN:
         return False, False
     fg = _user32.GetForegroundWindow()
     if fg and _is_dota_process(fg):
         return True, True
-    hwnd = _user32.FindWindowW(None, DOTA_WINDOW_TITLE)
-    return bool(hwnd and _is_dota_process(hwnd)), False
+    running = bool(find_dota_window())
+    return running, running and bool(fg) and WINDOW_TITLE in window_title(fg)
 
 
 def keep_topmost(hwnd: int | None) -> None:
@@ -319,7 +372,17 @@ def own_console() -> bool:
     return ctypes.windll.kernel32.GetConsoleProcessList(procs, 4) == 1
 
 
-# ---------------------------------------------------------------- Dota 2 设置
+# ---------------------------------------------------------------- Dota 2 显示模式
+
+def parse_video(cfg: dict) -> str:
+    """video.txt 的设置 → fullscreen（独占全屏）/ borderless（无边框窗口）/ windowed（窗口化）。"""
+    def on(key):
+        return str(cfg.get(key, "0")).strip() == "1"
+
+    if on("setting.fullscreen"):
+        return "fullscreen"
+    return "borderless" if on("setting.nowindowborder") else "windowed"
+
 
 def dota_display_mode() -> str | None:
     """读取最近使用的 Dota 2 账号的 video.txt：返回 fullscreen / borderless / windowed，读不到返回 None。"""
@@ -332,11 +395,49 @@ def dota_display_mode() -> str | None:
     latest = max(files, key=os.path.getmtime)
     try:
         data = kv.load_file(latest)
-    except OSError:
+    except (OSError, ValueError):
         return None
-    cfg = next((v for v in data.values() if isinstance(v, dict)), {})
-    if str(cfg.get("setting.fullscreen", "0")).strip() == "1":
+    return parse_video(next((v for v in data.values() if isinstance(v, dict)), {}))
+
+
+def classify_window(style: int, exclusive: bool) -> str:
+    """按窗口样式判断显示模式：有标题栏 = 窗口化；没有 = 无边框窗口（有的无边框窗口也带可拖动的边框，不算窗口化）；
+    系统报告有程序在独占全屏（exclusive）= 独占全屏。"""
+    if exclusive:
         return "fullscreen"
-    if str(cfg.get("setting.nowindowborder", "0")).strip() == "1":
-        return "borderless"
-    return "windowed"
+    if (style & WS_CAPTION) == WS_CAPTION:
+        return "windowed"
+    return "borderless"
+
+
+def live_display_mode(hwnd: int | None = None) -> str | None:
+    """看正在运行的 Dota 2 窗口判断显示模式；没开游戏、或游戏最小化了看不出来时返回 None。
+    独占全屏只有游戏在前台时才看得出来（切出去时游戏会最小化），所以不在前台时只区分窗口化 / 无边框。"""
+    if not IS_WIN:
+        return None
+    hwnd = hwnd or find_dota_window()
+    if not hwnd or _user32.IsIconic(hwnd):
+        return None
+    style = _user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
+    exclusive = False
+    if _user32.GetForegroundWindow() == hwnd:
+        state = ctypes.c_int(0)
+        try:
+            if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0:
+                exclusive = state.value == QUNS_RUNNING_D3D_FULL_SCREEN
+        except (AttributeError, OSError):
+            pass
+    return classify_window(style, exclusive)
+
+
+def display_mode() -> str | None:
+    """优先看正在运行的游戏窗口，没开游戏时读 video.txt。"""
+    return live_display_mode() or dota_display_mode()
+
+
+def display_note(mode: str | None) -> str | None:
+    """只有独占全屏需要提示；无边框窗口和窗口化都正常支持。"""
+    if mode != "fullscreen":
+        return None
+    return ("Dota 2 现在是「独占全屏」显示模式，悬浮窗和商店框会被游戏挡住：设置 → 视频 → 显示模式 "
+            "改成「无边框窗口」或「窗口化」（两种都支持）。")

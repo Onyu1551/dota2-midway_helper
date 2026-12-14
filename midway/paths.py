@@ -28,6 +28,8 @@ TUJIAN_JSON = os.path.join(DATA_DIR, "tujian.json")
 CONFIG_JSON = os.path.join(DATA_DIR, "config.json")
 PROGRESS_JSON = os.path.join(DATA_DIR, "progress.json")
 WATCHLIST_JSON = os.path.join(DATA_DIR, "watchlist.json")
+# 随程序发布的选取率参考数据：放在 midway/ 包里（打包时 build_exe.py 用 --add-data 带上，不在 data/ 里）
+META_STATS_JSON = os.path.join(RESOURCE_DIR, "midway", "meta_stats.json")
 
 DOTA_APP_ID = "570"
 
