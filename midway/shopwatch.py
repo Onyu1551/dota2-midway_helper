@@ -118,21 +118,41 @@ class ShopWatcher:
                 self._last_offers = None
             return INTERVAL_IDLE
         self._last_seen = now
-        self._note(offers, rect, cost)
+        skipped: list = []
+        planned = shopscan.plan_marks(offers, needs, self.cat.cn, skipped)
+        self._note(offers, planned, skipped, needs, rect, cost)
         x0, y0 = rect[0], rect[1]
-        marks = [replace(m, rect=(m.rect[0] + x0, m.rect[1] + y0, m.rect[2], m.rect[3]))
-                 for m in shopscan.plan_marks(offers, needs, self.cat.cn)]
+        marks = [replace(m, rect=(m.rect[0] + x0, m.rect[1] + y0, m.rect[2], m.rect[3])) for m in planned]
         self._publish(marks)
         return INTERVAL_OPEN
 
-    def _note(self, offers: list, rect: tuple, cost: float) -> None:
-        """商店里的东西变了时记一行日志，方便排查认错的情况。"""
-        key = tuple((o.kind, o.name) for o in offers)
+    def _note(self, offers: list, marks: list, skipped: list, needs: dict, rect: tuple, cost: float) -> None:
+        """认出的商品、配件行、要画的框或者因为变暗没画的框变了时记日志，方便排查。"""
+        cn = self.cat.cn
+        key = (tuple((o.kind, o.name, tuple(r.name for r in o.rows)) for o in offers),
+               tuple((m.kind, m.name, m.under) for m in marks), tuple((m.name, m.under) for m, _ in skipped))
         if key == self._last_offers:
             return
         self._last_offers = key
-        cols = "、".join(self.cat.cn(o.name) for o in offers if o.kind == "offer")
-        lim = "、".join(self.cat.cn(o.name) for o in offers if o.kind == "limited")
+        cols = "、".join(cn(o.name) for o in offers if o.kind == "offer")
+        lim = "、".join(cn(o.name) for o in offers if o.kind == "limited")
         rows = sum(len(o.rows) for o in offers)
         self.log(f"商店读屏：{cols}" + (f"；限时特惠 {lim}" if lim else "") +
                  f"（认出 {rows} 行配件，画面 {rect[2]}×{rect[3]}，用时 {cost * 1000:.0f} 毫秒）")
+        detail = "；".join(f"{cn(o.name)}：{'、'.join(cn(r.name) for r in o.rows) or '无'}"
+                           for o in offers if o.kind == "offer")
+        self.log(f"  配件行 {detail}")
+
+        def label(m):
+            where = "（限时特惠）" if m.under == "限时特惠" else (f"（在{m.under}下面）" if m.under else "")
+            return f"{'金' if m.kind == 'watch' else '青'} {m.cn}{where}"
+
+        if marks:
+            self.log(f"  画框 {len(marks)} 个：" + "、".join(label(m) for m in marks))
+        else:
+            want = "、".join(list(needs["watch"].values()) + [cn(n) for n in needs["part"]])
+            self.log(f"  画框 0 个：商店里没有要找的东西（关注的和缺的：{want or '无'}）")
+        if skipped:
+            ref = shopscan.scene_tone(offers)
+            self.log(f"  变暗没画 {len(skipped)} 个（这一屏正常亮度 {ref[0]:.2f}、鲜艳 {ref[1]:.2f}）：" + "、".join(
+                f"{label(m)} 亮度 {h.lum:.2f} 鲜艳 {'-' if h.sat is None else f'{h.sat:.2f}'}" for m, h in skipped))

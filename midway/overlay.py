@@ -47,8 +47,10 @@ if IS_WIN:
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD]
     _user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
-    _user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
-    _user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
     _kernel32 = ctypes.windll.kernel32
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -64,8 +66,7 @@ WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x8, 0x80, 
 WS_EX_TRANSPARENT, WS_EX_LAYERED, LWA_COLORKEY, LWA_ALPHA = 0x20, 0x80000, 0x1, 0x2
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DOTA_WINDOW_TITLE = "Dota 2"
-WDA_EXCLUDEFROMCAPTURE = 0x11
-EXCLUDE_MIN_BUILD = 19041  # Windows 10 2004
+DWMWA_CLOAKED = 14
 
 
 # ---------------------------------------------------------------- 详情小窗
@@ -208,42 +209,60 @@ def foreground_dota() -> int | None:
     return fg if fg and _is_dota_process(fg) else None
 
 
-def windows_build() -> int:
-    """Windows 的内部版本号（比如 19045、26100）；拿不到时返回 0。"""
-    try:
-        v = sys.getwindowsversion()
-    except AttributeError:
-        return 0
-    pv = getattr(v, "platform_version", None)  # 真实版本，不受程序兼容性清单影响
-    return int(pv[2] if pv else v.build)
+def make_frame_window(hwnd: int | None, key_rgb: tuple[int, int, int]) -> None:
+    """商店框的小窗：和悬浮圆标完全一样的置顶、不抢焦点、不进任务栏的抠色透明窗口（悬浮圆标在游戏上面看得见）。
+    key_rgb 这个颜色的像素完全透明，鼠标点在透明处直接落到游戏上；只有框线本身挡鼠标。
 
-
-def exclude_from_capture(hwnd: int | None) -> bool:
-    """让窗口不出现在截屏和录屏里（WDA_EXCLUDEFROMCAPTURE），商店读屏就截不到助手自己画的框。
-    Windows 10 2004 之前没有这个效果，这个值会被当成 WDA_MONITOR：截屏里变成一块黑，反而盖住下面的图标，
-    所以旧系统上不设。系统不让设时也不报错。返回是否设上了。"""
-    if not (IS_WIN and hwnd) or windows_build() < EXCLUDE_MIN_BUILD:
-        return False
-    try:
-        return bool(_user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
-    except (AttributeError, OSError):
-        return False
-
-
-def set_passthrough(hwnd: int | None, key_rgb: tuple[int, int, int]) -> None:
-    """抠色透明的小窗（商店框）：鼠标穿透、不抢焦点、不进任务栏、不进截屏；key_rgb 这个颜色的像素完全透明。"""
+    以前的版本还加了 WS_EX_TRANSPARENT（整窗鼠标穿透）和 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)
+    （不进截屏）。实测 4K 无边框 Dota 2 里一个框都看不见；这两样是框窗口和看得见的圆标仅有的区别，所以都去掉了。
+    不进截屏也让助手没法截屏确认框到底显示出来没有。框画在图标外面一圈，被截进画面不影响认图标。"""
     if not (IS_WIN and hwnd):
         return
     ex = _user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-    want = (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) \
-        & ~WS_EX_APPWINDOW
+    want = (ex | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & ~(WS_EX_APPWINDOW |
+                                                                                           WS_EX_TRANSPARENT)
     if want != ex:
         _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want)
     r, g, b = key_rgb
     _user32.SetLayeredWindowAttributes(hwnd, r | (g << 8) | (b << 16), 255, LWA_COLORKEY)
     _user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
-    exclude_from_capture(hwnd)
+
+
+def describe_window(hwnd: int | None) -> str:
+    """排查用：窗口是否可见、位置、置顶 / 穿透 / 分层、有没有被系统隐藏（DWM cloak）。"""
+    if not (IS_WIN and hwnd):
+        return "没有窗口"
+    r = wintypes.RECT()
+    _user32.GetWindowRect(hwnd, ctypes.byref(r))
+    ex = _user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    cloaked = wintypes.DWORD(0)
+    try:
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
+    except (AttributeError, OSError):
+        pass
+    flags = [name for bit, name in ((WS_EX_TOPMOST, "置顶"), (WS_EX_TRANSPARENT, "穿透"), (WS_EX_LAYERED, "分层"))
+             if ex & bit]
+    return (f"{'可见' if _user32.IsWindowVisible(hwnd) else '不可见'} {r.left},{r.top} "
+            f"{r.right - r.left}×{r.bottom - r.top} {'/'.join(flags) or '普通'}"
+            + (f" 被系统隐藏({cloaked.value})" if cloaked.value else ""))
+
+
+def z_above(a: int | None, b: int | None) -> bool | None:
+    """窗口 a 是否在窗口 b 上面（按系统的窗口叠放顺序）；找不到时返回 None。"""
+    if not (IS_WIN and a and b):
+        return None
+    order: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _):
+        order.append(hwnd)
+        return len(order) < 4096
+
+    _user32.EnumWindows(cb, 0)  # 从最上面往下
+    if a not in order or b not in order:
+        return None
+    return order.index(a) < order.index(b)
 
 
 def dota_state() -> tuple[bool, bool]:

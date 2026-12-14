@@ -381,21 +381,65 @@ class HardeningTest(unittest.TestCase):
             self.assertTrue(near(o.rect, want), (o.rect, want))  # 大小也是小的那档
 
     @unittest.skipUnless(overlay.IS_WIN, "只在 Windows 上有")
-    def test_marks_are_excluded_from_capture_on_new_windows(self):
+    def test_frame_window_matches_floating_icon_style(self):
+        """框窗口的样式和看得见的悬浮圆标一样：置顶、不抢焦点、不进任务栏、抠色透明；
+        不再整窗鼠标穿透，也不设 WDA_EXCLUDEFROMCAPTURE（真机游戏里设了以后看不见框）。"""
         with mock.patch.object(overlay, "_user32") as u:
-            u.GetWindowLongPtrW.return_value = 0
-            with mock.patch.object(overlay, "windows_build", return_value=overlay.EXCLUDE_MIN_BUILD):
-                overlay.set_passthrough(123, (255, 0, 254))
-            u.SetWindowDisplayAffinity.assert_called_once_with(123, overlay.WDA_EXCLUDEFROMCAPTURE)
-            u.SetWindowDisplayAffinity.reset_mock()
-            # 旧系统上这个值等于 WDA_MONITOR（截屏里一块黑，会盖住图标），不设
-            with mock.patch.object(overlay, "windows_build", return_value=18363):
-                overlay.set_passthrough(123, (255, 0, 254))
+            u.GetWindowLongPtrW.return_value = overlay.WS_EX_TRANSPARENT | overlay.WS_EX_APPWINDOW
+            overlay.make_frame_window(123, (255, 0, 254))
+            ex = u.SetWindowLongPtrW.call_args[0][2]
+            for bit in (overlay.WS_EX_LAYERED, overlay.WS_EX_NOACTIVATE, overlay.WS_EX_TOOLWINDOW,
+                        overlay.WS_EX_TOPMOST):
+                self.assertTrue(ex & bit, hex(bit))
+            self.assertFalse(ex & overlay.WS_EX_TRANSPARENT)
+            self.assertFalse(ex & overlay.WS_EX_APPWINDOW)
+            u.SetLayeredWindowAttributes.assert_called_once_with(123, 0xFE00FF, 255, overlay.LWA_COLORKEY)
             u.SetWindowDisplayAffinity.assert_not_called()
-            u.SetWindowDisplayAffinity.side_effect = OSError("not supported")
-            with mock.patch.object(overlay, "windows_build", return_value=26100):
-                self.assertFalse(overlay.exclude_from_capture(123))  # 设不上也不报错
-        self.assertGreater(overlay.windows_build(), 0)
+
+    def test_scene_wide_dimming_is_not_faded(self):
+        """开了 HDR、调了亮度时整屏一起变暗：跟这一屏正常的图标比，不会把正常的全当成「已拥有」。"""
+        canvas, where = shop_canvas()
+        canvas.shade((0, 0, W, H), 0.4)  # 整屏只剩 0.4
+        canvas.shade(where[("item_fa", "item_x")], 0.15)  # 已拥有：0.4 再乘 0.15
+        canvas.shade(where[("item_fc", "item_x")], 0.7)  # 买不起：0.4 × 0.7
+        offers = self.scan(shopscan.Scanner(templates()), canvas, 0.0)
+        ref = shopscan.scene_tone(offers)
+        self.assertAlmostEqual(ref[0], 0.4, delta=0.05)
+        by_col = {o.name: o for o in offers}
+        owned = next(r for r in by_col["item_fa"].rows if r.name == "item_x")
+        poor = next(r for r in by_col["item_fc"].rows if r.name == "item_x")
+        normal = by_col["item_fb"]
+        self.assertTrue(shopscan.faded(normal))  # 只按绝对亮度比：正常的也会被当成变暗
+        self.assertFalse(shopscan.faded(normal, ref))  # 跟这一屏比就不会
+        self.assertTrue(shopscan.faded(owned, ref))
+        self.assertFalse(shopscan.faded(poor, ref))
+        st = {"hero_name": "npc_dota_hero_t", "gold": 0, "abilities": [], "items": []}
+        needs = shopscan.needs_from_advice(advisor.analyze(self.cat, st, ["item_t", "item_fb"]))
+        skipped = []
+        marks = shopscan.plan_marks(offers, needs, self.cat.cn, skipped)
+        self.assertEqual([(m.kind, m.name, m.under) for m in marks],
+                         [("watch", "item_fb", ""), ("part", "item_x", "成品丙")])
+        self.assertEqual([(m.name, m.under) for m, _ in skipped], [("item_x", "成品甲")])
+        self.assertAlmostEqual(skipped[0][1].lum, 0.06, delta=0.03)
+
+    def test_frame_geometry_is_thick_and_clear_of_icon(self):
+        for h, kind in ((52, "part"), (104, "watch"), (90, "part")):
+            rect = (1000, 400, h * 88 / 64, h)
+            X, Y, Wd, Hd, t, o = shopscan.frame_geometry(rect, kind)
+            pad = 1000 - X
+            self.assertEqual((pad, 400 - Y), (pad, pad))
+            self.assertEqual((Wd, Hd), (round(rect[2]) + 2 * pad, h + 2 * pad))
+            gap = pad - t - 2 * o
+            self.assertGreater(gap, rect[3] * 0.045)  # _refine 放大 9%（每边 4.5%）也碰不到框
+            if h >= 100:
+                self.assertGreaterEqual(t, 8)  # 4K 下框线够粗
+            px, py = shopscan.frame_probe(rect, kind)
+            self.assertTrue(Y + o <= py < Y + o + t and X < px < X + Wd)  # 探测点在彩色线上
+
+    @unittest.skipUnless(overlay.IS_WIN, "只在 Windows 上有")
+    def test_describe_window_and_z_order_helpers(self):
+        self.assertEqual(overlay.describe_window(None), "没有窗口")
+        self.assertIsNone(overlay.z_above(None, 1))
 
 
 class WatcherTest(unittest.TestCase):
@@ -416,6 +460,12 @@ class WatcherTest(unittest.TestCase):
         x, y, ww, hh = where["item_fb"]
         self.assertTrue(near(marks[0].rect, (x + 100, y + 50, ww, hh)))  # 换成屏幕坐标
         self.assertTrue(any(line.startswith("商店读屏：成品甲、成品乙、成品丙；限时特惠 特惠") for line in logs), logs)
+        # 日志里写清楚认出了哪些配件行、画了哪些框，方便排查「游戏里没看到框」
+        self.assertIn("  配件行 成品甲：X件、Y件；成品乙：Z件、W件；成品丙：X件、V件", logs)
+        self.assertIn("  画框 1 个：金 成品乙", logs)
+        n = len(logs)
+        w.step()
+        self.assertEqual(len(logs), n)  # 没变化就不重复记
         w.enabled = False
         w.step()
         self.assertEqual(w.snapshot()[1], [])
@@ -423,6 +473,28 @@ class WatcherTest(unittest.TestCase):
         w.enabled, rect[0] = True, None  # 切出了游戏
         w.step()
         self.assertEqual(w.snapshot()[1], [])
+
+    def test_log_explains_zero_marks_and_dimmed_skips(self):
+        cat = advisor.Catalog(gamedata(), None)
+        canvas, where = shop_canvas()
+        canvas.shade(where[("item_fa", "item_x")], 0.15)  # 已拥有的那行变暗
+        img = canvas.image()
+        logs = []
+        w = ShopWatcher(cat, FakeIcons(), log=logs.append, foreground=lambda: (0, 0, W, H),
+                        grab_window=lambda r: (lambda x, y, ww, hh: img.crop(x, y, ww, hh)), clock=lambda: 10.0)
+        st = {"hero_name": "npc_dota_hero_t", "gold": 0, "abilities": [], "items": []}
+        w.update(advisor.analyze(cat, st, ["item_t"]))
+        w.step()
+        self.assertIn("  画框 1 个：青 X件（在成品丙下面）", logs)
+        skip = next(line for line in logs if line.startswith("  变暗没画 1 个"))
+        self.assertIn("青 X件（在成品甲下面） 亮度 0.1", skip)
+        # 关注的东西商店里一件都没有：说清楚在找什么
+        logs.clear()
+        w2 = ShopWatcher(cat, FakeIcons(), log=logs.append, foreground=lambda: (0, 0, W, H),
+                         grab_window=lambda r: (lambda x, y, ww, hh: img.crop(x, y, ww, hh)), clock=lambda: 10.0)
+        w2.update(advisor.analyze(cat, st, ["item_q"]))
+        w2.step()
+        self.assertIn("  画框 0 个：商店里没有要找的东西（关注的和缺的：Q件）", logs)
 
 
 HAVE_GAME = os.path.isfile(paths.GAMEDATA_JSON) and bool(paths.dota_dir())

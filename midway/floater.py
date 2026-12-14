@@ -16,7 +16,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from . import hotkeys, overlay
+from . import hotkeys, overlay, screencap, shopscan
 from .itemstats import VAL_CLOSE, VAL_OPEN
 
 C = {
@@ -38,7 +38,16 @@ FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK 
 # 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
 WINDOW_NAME = "MidwayHelperFloat"
 KEY_RGB = (0xff, 0x00, 0xfe)
-MARK_COLOR = {"watch": C["gold"], "part": "#3fe0c5"}  # 商店里的框：金色 = 关注的物品，青色 = 路线上还缺的
+
+
+def _hex(rgb) -> str:
+    return "#%02x%02x%02x" % tuple(rgb)
+
+
+MARK_COLOR = {k: _hex(v) for k, v in shopscan.MARK_RGB.items()}  # 商店里的框：金色 = 关注的物品，青色 = 路线上还缺的
+OUTLINE = _hex(shopscan.OUTLINE_RGB)
+MARK_RAISE_EVERY = 1.0  # 框显示着时多久重新置顶一次（游戏窗口被激活时可能压到上面）
+MARK_CHECK_DELAY = 400  # 框摆出来多少毫秒后截屏核对一次
 MARK_POOL = 8  # 先建好的框窗口数；第一次显示窗口时可能抢一下焦点，所以不在游戏里临时建
 # 不用的框挪到这里。不能用 -32000：Windows 把最小化的窗口放在那个位置，Tk 会当成最小化，之后就挪不回来了
 OFFSCREEN = "+-20000+-20000"
@@ -255,7 +264,8 @@ def seen_summary(marks) -> list[dict]:
 
 
 class ShopMarks:
-    """在游戏商店的物品图标外面画框。每个框是一个小窗口：中间抠色透明、鼠标穿透、不抢焦点。
+    """在游戏商店的物品图标外面画框。每个框是一个小窗口：中间抠色透明（点在透明处直接落到游戏上）、不抢焦点，
+    窗口样式和悬浮圆标完全一样（见 overlay.make_frame_window）。
     窗口一直保持显示，不用的挪到屏幕外面：反复隐藏再显示，Tk 可能会把它激活，抢走游戏的键盘焦点。"""
 
     def __init__(self, root, pool: int = MARK_POOL):
@@ -279,8 +289,22 @@ class ShopMarks:
         top.geometry("10x10" + OFFSCREEN)
         top.deiconify()
         top.update_idletasks()
-        overlay.set_passthrough(overlay.root_hwnd(top), KEY_RGB)
+        overlay.make_frame_window(overlay.root_hwnd(top), KEY_RGB)
         return {"top": top, "cv": cv, "geo": None}
+
+    def shown(self) -> int:
+        """现在摆在屏幕上的框有几个。"""
+        return sum(1 for w in self.wins if w["geo"] is not None)
+
+    def describe(self) -> str:
+        """排查用：第一个摆出来的框窗口的状态，以及它在不在游戏窗口上面。"""
+        w = next((w for w in self.wins if w["geo"] is not None), None)
+        if w is None:
+            return "没有摆出来的框"
+        hwnd = overlay.root_hwnd(w["top"])
+        above = overlay.z_above(hwnd, overlay.foreground_dota())
+        where = {True: "在游戏窗口上面", False: "被游戏窗口压在下面", None: "游戏不在前台"}[above]
+        return f"框窗口 {overlay.describe_window(hwnd)}，{where}"
 
     def show(self, marks) -> None:
         key = [(m.kind, tuple(int(round(v)) for v in m.rect)) for m in marks]
@@ -305,19 +329,19 @@ class ShopMarks:
                 overlay.keep_topmost(overlay.root_hwnd(w["top"]))
 
     def _place(self, w: dict, m) -> None:
-        x, y, ww, hh = m.rect
-        t = max(2, round(hh / 16)) + (1 if m.kind == "watch" else 0)  # 线宽：按图标大小，金框粗一点
-        g = max(1, round(hh / 24))  # 框和图标之间留一点缝，不挡住图标
-        geo = (int(round(ww)) + 2 * (g + t), int(round(hh)) + 2 * (g + t),
-               int(round(x)) - g - t, int(round(y)) - g - t)
+        # 大小、线宽、和图标之间的缝都按图标大小算（shopscan.frame_geometry）：4K 下彩色线约 8 像素，
+        # 两边各描一道深色边，亮背景上也看得清；金框（关注的物品）比青框粗一点
+        X, Y, W, H, t, o = shopscan.frame_geometry(m.rect, m.kind)
+        geo = (W, H, X, Y)
         color = MARK_COLOR.get(m.kind, C["info"])
         if w["geo"] == (geo, color):
             return
-        W, H, X, Y = geo
         top, cv = w["top"], w["cv"]
         cv.configure(width=W, height=H)
         cv.delete("all")
-        cv.create_rectangle(t / 2, t / 2, W - t / 2, H - t / 2, outline=color, width=t)
+        # 由外向里：深色描边、彩色框线、深色描边，再往里是抠掉的透明色（包括框和图标之间的缝）
+        for inset, fill in ((0, OUTLINE), (o, color), (o + t, OUTLINE), (2 * o + t, KEY)):
+            cv.create_rectangle(inset, inset, W - inset, H - inset, fill=fill, outline="")
         top.geometry(f"{W}x{H}+{X}+{Y}")
         # 先让 Tk 把新位置真正应用到窗口上，再调整层级：在这之前调 SetWindowPos，Tk 会收到旧位置的通知，
         # 把还没应用的新位置覆盖掉，框就留在屏幕外了
@@ -368,6 +392,8 @@ class Floater:
         self.shop = getattr(app, "shop_watch", None)
         self.marks = ShopMarks(self.root) if self.shop is not None else None
         self._marks_state = None
+        self._marks_raised = 0.0
+        self._marks_checked: tuple | None = None
         self.hk = hotkeys.Hotkeys(cfg.get("hotkeys"), log=log) if use_hotkeys else None
         if self.hk and hasattr(app, "hotkeys"):
             app.hotkeys = self.hk.status
@@ -948,7 +974,7 @@ class Floater:
         if self.panel_open:
             self._render_panel()
 
-    def _sync_marks(self, f: dict):
+    def _sync_marks(self, f: dict, now: float):
         """把读屏的结果画到游戏上。关掉设置、按快捷键隐藏、切出游戏时立刻撤掉框。"""
         on = bool(f.get("shop_marks", True)) and not self._hidden_user
         self.shop.enabled = on
@@ -959,7 +985,31 @@ class Floater:
         if state != self._marks_state:
             self._marks_state = state
             self.marks.show(marks if on else [])
+            if on and marks:
+                self._marks_raised = now
+                self.root.after(MARK_CHECK_DELAY, lambda ms=list(marks): self._verify_marks(ms))
             self.refresh()  # 面板里「商店里能买」那一行跟着变
+        elif self.marks.shown() and now - self._marks_raised >= MARK_RAISE_EVERY:
+            # 游戏窗口被激活时可能压到框上面：框显示着的时候每秒重新置顶一次
+            self._marks_raised = now
+            self.marks.keep_on_top()
+
+    def _verify_marks(self, marks: list):
+        """框摆出来以后截屏看一眼每个框的框线：颜色对得上，才说明框真的显示在游戏上面了。结果变了才记日志。"""
+        if not overlay.IS_WIN or self.marks is None or not self.marks.shown():
+            return
+        seen = 0
+        for m in marks:
+            x, y = shopscan.frame_probe(m.rect, m.kind)
+            img = screencap.grab(x, y, 1, 1)
+            px = img.pixel(x, y) if img else None
+            if px and max(abs(a - b) for a, b in zip(px, shopscan.MARK_RGB.get(m.kind, (0, 0, 0)))) <= 40:
+                seen += 1
+        result = (len(marks), seen)
+        if result != self._marks_checked:
+            self._marks_checked = result
+            self.log(f"商店框：摆出 {len(marks)} 个，截屏核对看得见 {seen} 个" +
+                     ("" if seen == len(marks) else f"（{self.marks.describe()}）"))
 
     def _tick(self):
         if self._stop:
@@ -982,7 +1032,7 @@ class Floater:
                 self._hidden_auto = auto
                 self._apply_visibility()
             if self.shop is not None:
-                self._sync_marks(f)
+                self._sync_marks(f, now)
             v = self.app.version
             if v != self._seen or now - self._last_refresh >= 2:
                 self._seen, self._last_refresh = v, now

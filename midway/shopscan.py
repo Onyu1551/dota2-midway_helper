@@ -46,7 +46,8 @@ TIE = 0.015  # 分数差这么一点以内算分不出来（图标相同），�
 LUM_MIN = 0.45  # 亮度低于原图标的这个比例：已拥有 / 已买，不画框
 SAT_MIN = 0.45  # 鲜艳程度（彩度 / 亮度）低于原图标的这个比例：被灰色罩住，不画框
 SAT_REF_MIN = 0.12  # 原图标本身就接近灰色时（彩度 / 亮度低于这个值）不比鲜艳程度
-ACT_MIN = 24  # 活动度阈值：相邻采样行平均亮度差（R+2G+B，0~1020）
+ACT_MIN = 24  # 活动度阈值：相邻采样行平均亮度差（R+2G+B，0~1020）；整屏偏暗时按对比度往下调，最低 ACT_FLOOR
+ACT_FLOOR = 6
 FULL_EVERY = 1.5  # 没找到商店时，全宽搜索的最短间隔（秒）
 
 
@@ -115,6 +116,15 @@ class Image:
                               (d[a + gi] + d[a2 + gi] + d[b + gi] + d[b2 + gi]) / 4,
                               (d[a + bi] + d[a2 + bi] + d[b + bi] + d[b2 + bi]) / 4))
         return _tone(cells)
+
+    def pixel(self, x: float, y: float) -> tuple[int, int, int] | None:
+        """窗口坐标 (x, y) 处的 (R, G, B)；不在这块图里时返回 None。"""
+        x, y = int(x) - self.ox, int(y) - self.oy
+        if not (0 <= x < self.w and 0 <= y < self.h):
+            return None
+        o = (y * self.w + x) * self.bpp
+        d = self.data
+        return d[o + self.ri], d[o + self.gi], d[o + self.bi]
 
     def lum_rows(self, ys: list, x0: int, x1: int) -> list[list[int]]:
         """若干行（窗口坐标）在 [x0, x1) 里每个像素的亮度近似 R+2G+B。"""
@@ -331,10 +341,26 @@ class Offer:
     sat: float | None = None
 
 
-def faded(hit) -> bool:
-    """暗到原来的一半以下（已拥有的配件行、买过的限时特惠），或者被灰色罩住：这时不画框。
-    买不起的图标只暗到 0.7，不算。"""
-    return hit.lum < LUM_MIN or (hit.sat is not None and hit.sat < SAT_MIN)
+def faded(hit, ref: tuple[float, float] = (1.0, 1.0)) -> bool:
+    """暗到正常的一半以下（已拥有的配件行、买过的限时特惠），或者被灰色罩住：这时不画框。
+    买不起的图标只暗到 0.7，不算。ref 是这一屏正常图标的明暗（见 scene_tone），开了 HDR、调了亮度时整屏一起变，
+    跟着它比，不会把正常的全当成变暗。"""
+    return hit.lum < LUM_MIN * ref[0] or (hit.sat is not None and hit.sat < SAT_MIN * ref[1])
+
+
+def scene_tone(offers: list) -> tuple[float, float]:
+    """这一屏「正常」图标的 (亮度比, 鲜艳程度比)：取各栏成品大图标的中位数，限制在 0.25~1.6。
+    游戏样式表里成品大图标不会因为已拥有、买不起而变暗（变暗的只有配件行和限时特惠），所以拿它们当基准；
+    开了 HDR、调了亮度、录屏软件改了颜色时，基准跟着整屏一起变。"""
+    finals = [o for o in offers if getattr(o, "kind", "offer") == "offer"]
+
+    def median(vals):
+        vals = sorted(v for v in vals if v is not None)
+        if not vals:
+            return 1.0
+        return min(1.6, max(0.25, vals[len(vals) // 2]))
+
+    return median(o.lum for o in finals), median(o.sat for o in finals)
 
 
 def _runs(vals: list, thr: float, min_len: float, max_gap: int) -> list[tuple[int, int]]:
@@ -530,8 +556,13 @@ class Scanner:
         act = [0] * len(rows[0])
         for a, b in zip(rows, rows[1:]):
             act = list(map(operator.add, act, map(abs, map(operator.sub, a, b))))
+        # 阈值跟着这一条的对比度走：整屏偏暗（HDR、调过亮度）时图标的变化也跟着变小，用固定阈值会一个都找不到。
+        # 正常画面里还是原来的固定值
+        srt = sorted(act)
+        p90 = srt[int(len(srt) * 0.9)] if srt else 0
+        thr = max(ACT_FLOOR * (n - 1), min(ACT_MIN * (n - 1), 0.25 * p90))
         found: list[Offer] = []
-        for a, b in _runs(act, ACT_MIN * (n - 1), 0.5 * fw, max(2, int(3 * s))):
+        for a, b in _runs(act, thr, 0.5 * fw, max(2, int(3 * s))):
             length = b - a
             if length > 3.2 * fw:  # 太长：不是单个图标（比如游戏场景）
                 continue
@@ -632,6 +663,27 @@ class Scanner:
 
 # ---------------------------------------------------------------- 画哪些框
 
+MARK_RGB = {"watch": (0xf2, 0xc9, 0x4c), "part": (0x3f, 0xe0, 0xc5)}  # 金框 = 关注的物品，青框 = 路线上还缺的
+OUTLINE_RGB = (0x0b, 0x0c, 0x10)  # 彩色框线两边各描一道深色边，亮背景上也看得清
+
+
+def frame_geometry(rect: tuple, kind: str) -> tuple[int, int, int, int, int, int]:
+    """框窗口在屏幕上的 (X, Y, 宽, 高) 和彩色线宽 t、深色描边宽 o，都按图标大小算。
+    框画在图标外面一圈，中间留出缝：比 _refine 放大 9% 能碰到的范围还宽，框被截进画面也不影响认图标。"""
+    x, y, w, h = rect
+    t = max(2, round(h / 14)) + (1 if kind == "watch" else 0)
+    o = max(1, round(h / 52))
+    gap = max(3, round(h / 12))
+    pad = gap + 2 * o + t
+    return round(x) - pad, round(y) - pad, round(w) + 2 * pad, round(h) + 2 * pad, t, o
+
+
+def frame_probe(rect: tuple, kind: str) -> tuple[int, int]:
+    """框上边彩色线正中间的一个点（屏幕坐标），用来截屏自检框到底有没有显示出来。"""
+    X, Y, W, _, t, o = frame_geometry(rect, kind)
+    return X + W // 2, Y + o + t // 2
+
+
 @dataclass
 class Mark:
     rect: tuple  # (x, y, w, h)
@@ -672,11 +724,13 @@ def needs_from_advice(adv: dict, expand=None) -> dict:
     return {"watch": watch, "part": part, "cn": cn}
 
 
-def plan_marks(offers: list[Offer], needs: dict, name_of=None) -> list[Mark]:
+def plan_marks(offers: list[Offer], needs: dict, name_of=None, skipped: list | None = None) -> list[Mark]:
     """要画哪些框。name_of(物品名) → 中文名；不给时用 needs 里记的中文名。
-    一栏的成品已经画了框时，它下面只为同一批目标服务的配件行不再重复画框。"""
+    一栏的成品已经画了框时，它下面只为同一批目标服务的配件行不再重复画框。
+    skipped 不为 None 时，把「本来要画、但变暗了所以没画」的记进去：(Mark, 命中)。"""
     watch, part = needs.get("watch") or {}, needs.get("part") or {}
     names = needs.get("cn") or {}
+    ref = scene_tone(offers)
 
     def cn(n):
         return names.get(n) or (name_of(n) if name_of else n)
@@ -688,14 +742,21 @@ def plan_marks(offers: list[Offer], needs: dict, name_of=None) -> list[Mark]:
             return Mark(hit.rect, "part", hit.name, cn(hit.name), list(part[hit.name]), under)
         return None
 
+    def checked(hit, under):
+        m = mark(hit, under)
+        if m and faded(hit, ref):  # 暗下去的（已拥有的配件行、买过的限时特惠）不画框
+            if skipped is not None:
+                skipped.append((m, hit))
+            return None
+        return m
+
     out = []
     for o in offers:
-        # 暗下去的（已拥有的配件行、买过的限时特惠）不画框
-        top = None if faded(o) else mark(o, "限时特惠" if o.kind == "limited" else "")
+        top = checked(o, "限时特惠" if o.kind == "limited" else "")
         if top:
             out.append(top)
         for r in o.rows:
-            m = None if faded(r) else mark(r, cn(o.name))
+            m = checked(r, cn(o.name))
             if m and (m.kind == "watch" or not top or not set(m.targets) <= set(top.targets)):
                 out.append(m)
     return out
