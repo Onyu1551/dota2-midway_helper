@@ -124,6 +124,16 @@ class ComposeGameRulesTest(unittest.TestCase):
         apex = next(line for line in lines if line.startswith("• 极"))
         self.assertIn("要先刷出 臂甲", apex)
 
+    def test_shop_seen_line_under_watch(self):
+        a = self.adv("item_a", gold=300, watch=["item_vambrace"])
+        a["shop_seen"] = [{"name": "item_bracer", "cn": "护腕", "kind": "part", "under": "丙", "targets": ["臂甲"]},
+                          {"name": "item_vambrace", "cn": "臂甲", "kind": "watch", "under": "限时特惠", "targets": []}]
+        v = compose(a)
+        line = next(seg for seg in v["lines"] if seg and seg[0][0] == "商店里能买：")
+        self.assertEqual("".join(s[0] for s in line), "商店里能买：护腕（在丙下面）、臂甲（限时特惠）")
+        self.assertIn(("护腕", "name", "item_bracer"), line)  # 物品名带图标
+        self.assertFalse(any(seg and seg[0][0] == "商店里能买：" for seg in compose(self.adv("item_a"))["lines"]))
+
     def test_watch_section_first_and_not_repeated(self):
         v = compose(self.adv("item_a", gold=300, watch=["item_vambrace", "item_d"]))
         lines = text_of(v["lines"])

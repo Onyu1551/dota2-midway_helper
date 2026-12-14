@@ -58,6 +58,7 @@ class App:
         self.display_mode: str | None = None
         self.allow_lan = False  # --lan 时允许用局域网 IP 访问
         self.icons = None  # IconStore，由 run.py 设置
+        self.shop_watch = None  # 商店读屏（shopwatch.ShopWatcher），开悬浮窗时由 run.py 设置
         # 收不到游戏数据时的诊断。由 run.py 打开；测试里默认关闭，免得读到真实的游戏进程、往游戏目录里写文件
         self.diag_enabled = False
         self.auto_fix_cfg = False  # 正在运行的游戏装在别处时，把 GSI 配置也写进那个目录
@@ -163,10 +164,12 @@ class App:
     def floater_settings(self) -> dict:
         with self.cfg_lock:
             f = dict(self.cfg.get("floater") or {})
-        return {"only_with_dota": bool(f.get("only_with_dota")), "click_through": bool(f.get("click_through"))}
+        return {"only_with_dota": bool(f.get("only_with_dota")), "click_through": bool(f.get("click_through")),
+                # 商店读屏画框默认打开；没有悬浮窗（--no-float）或不是 Windows 时不可用
+                "shop_marks": bool(f.get("shop_marks", True)), "shop_marks_available": self.shop_watch is not None}
 
     def set_settings(self, data: dict) -> dict:
-        changes = {k: bool(data[k]) for k in ("only_with_dota", "click_through") if k in data}
+        changes = {k: bool(data[k]) for k in ("only_with_dota", "click_through", "shop_marks") if k in data}
         if not changes:
             return {"ok": False, "error": "没有可改的设置"}
         self.update_config("floater", **changes)

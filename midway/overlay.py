@@ -59,7 +59,7 @@ HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0010, 0x0020
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x8, 0x80, 0x40000, 0x08000000
-WS_EX_TRANSPARENT, WS_EX_LAYERED, LWA_ALPHA = 0x20, 0x80000, 0x2
+WS_EX_TRANSPARENT, WS_EX_LAYERED, LWA_COLORKEY, LWA_ALPHA = 0x20, 0x80000, 0x1, 0x2
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DOTA_WINDOW_TITLE = "Dota 2"
 
@@ -194,6 +194,29 @@ def window_process(hwnd: int | None) -> str:
 
 def _is_dota_process(hwnd: int) -> bool:
     return window_process(hwnd) == "dota2.exe"
+
+
+def foreground_dota() -> int | None:
+    """Dota 2 在前台时返回它的窗口句柄，否则返回 None。"""
+    if not IS_WIN:
+        return None
+    fg = _user32.GetForegroundWindow()
+    return fg if fg and _is_dota_process(fg) else None
+
+
+def set_passthrough(hwnd: int | None, key_rgb: tuple[int, int, int]) -> None:
+    """抠色透明的小窗（商店框）：鼠标穿透、不抢焦点、不进任务栏；key_rgb 这个颜色的像素完全透明。"""
+    if not (IS_WIN and hwnd):
+        return
+    ex = _user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    want = (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) \
+        & ~WS_EX_APPWINDOW
+    if want != ex:
+        _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want)
+    r, g, b = key_rgb
+    _user32.SetLayeredWindowAttributes(hwnd, r | (g << 8) | (b << 16), 255, LWA_COLORKEY)
+    _user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
 
 
 def dota_state() -> tuple[bool, bool]:

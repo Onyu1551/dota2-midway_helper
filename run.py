@@ -18,7 +18,8 @@ import threading
 import time
 import traceback
 
-from midway import __version__, advisor, config, diagnose, gamedata, gsi, overlay, paths, runlog, server, tujian
+from midway import (__version__, advisor, config, diagnose, gamedata, gsi, overlay, paths, runlog, server, shopwatch,
+                    tujian)
 from midway.icons import IconStore
 from midway.progress import Progress
 from midway.watchlist import Watchlist
@@ -42,11 +43,18 @@ def run_floater(app: server.App, url: str, cfg: dict, minimize_console: bool) ->
     except ImportError as e:
         print(f"[提示] 当前 Python 没有 tkinter（{e}），改用网页小窗。")
         return False
+    if overlay.IS_WIN and app.icons is not None:
+        # 商店读屏：在游戏商店里给关注的物品和缺的配件画框（只截屏认图标，不读游戏内存）
+        app.shop_watch = shopwatch.ShopWatcher(app.cat, app.icons, log=print)
     try:
         fl = floater.Floater(app, open_details=lambda: overlay.open_window(url), cfg=cfg, save_cfg=config.save)
     except tkinter.TclError as e:
         print(f"[提示] 无法创建悬浮图标（{e}），改用网页小窗。")
+        app.shop_watch = None
         return False
+    if app.shop_watch is not None:
+        app.shop_watch.start()
+        print("商店画框已打开：打开游戏商店时，关注的物品画金框，它们还缺的配件画青框（详情页的设置里可以关）。")
     signal.signal(signal.SIGINT, lambda *_: fl.request_stop())
     print("悬浮图标已显示在屏幕右侧：点一下展开建议，拖动可以换位置，面板上的「退出」关闭助手。")
     if fl.hk:

@@ -37,6 +37,11 @@ MAX_PANEL_RATIO = 0.7  # 面板最高占屏幕工作区的比例，超出部分�
 FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
 # 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
 WINDOW_NAME = "MidwayHelperFloat"
+KEY_RGB = (0xff, 0x00, 0xfe)
+MARK_COLOR = {"watch": C["gold"], "part": "#3fe0c5"}  # 商店里的框：金色 = 关注的物品，青色 = 路线上还缺的
+MARK_POOL = 8  # 先建好的框窗口数；第一次显示窗口时可能抢一下焦点，所以不在游戏里临时建
+# 不用的框挪到这里。不能用 -32000：Windows 把最小化的窗口放在那个位置，Tk 会当成最小化，之后就挪不回来了
+OFFSCREEN = "+-20000+-20000"
 
 
 def _fmt(n) -> str:
@@ -146,6 +151,18 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
                 lines.append(seg)
             if len(watch) > max_watch:
                 lines.append([(f"…还关注了 {len(watch) - max_watch} 件，点「详情」查看", "dim")])
+            seen = adv.get("shop_seen") or []
+            if seen:  # 商店读屏认出来、已经在游戏里画了框的
+                seg = [("商店里能买：", "dim")]
+                for i, m in enumerate(seen[:6]):
+                    if i:
+                        seg.append(("、", "dim"))
+                    seg.append((m["cn"], "name", m["name"]))
+                    if m.get("under"):
+                        seg.append(("（限时特惠）" if m["under"] == "限时特惠" else f"（在{m['under']}下面）", "dim"))
+                if len(seen) > 6:
+                    seg.append((f" 等 {len(seen)} 件", "dim"))
+                lines.append(seg)
         if craft:
             lines.append([("现在就能合成", "h_ok")])
             for e in craft[:max_craft]:
@@ -226,6 +243,89 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
     }
 
 
+def seen_summary(marks) -> list[dict]:
+    """商店里认出来、要画框的东西，给面板显示（同一件物品在同一处只列一次）。"""
+    out, keys = [], set()
+    for m in marks:
+        k = (m.name, m.under)
+        if k not in keys:
+            keys.add(k)
+            out.append({"name": m.name, "cn": m.cn, "kind": m.kind, "under": m.under, "targets": list(m.targets)})
+    return out
+
+
+class ShopMarks:
+    """在游戏商店的物品图标外面画框。每个框是一个小窗口：中间抠色透明、鼠标穿透、不抢焦点。
+    窗口一直保持显示，不用的挪到屏幕外面：反复隐藏再显示，Tk 可能会把它激活，抢走游戏的键盘焦点。"""
+
+    def __init__(self, root, pool: int = MARK_POOL):
+        self.root = root
+        self.wins: list[dict] = []
+        self._shown: list | None = None
+        for _ in range(pool):
+            self.wins.append(self._make())
+
+    def _make(self) -> dict:
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.title(WINDOW_NAME)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.configure(bg=KEY)
+        if overlay.IS_WIN:
+            top.attributes("-transparentcolor", KEY)
+        cv = tk.Canvas(top, bg=KEY, highlightthickness=0, bd=0, width=10, height=10)
+        cv.pack(fill="both", expand=True)
+        top.geometry("10x10" + OFFSCREEN)
+        top.deiconify()
+        top.update_idletasks()
+        overlay.set_passthrough(overlay.root_hwnd(top), KEY_RGB)
+        return {"top": top, "cv": cv, "geo": None}
+
+    def show(self, marks) -> None:
+        key = [(m.kind, tuple(int(round(v)) for v in m.rect)) for m in marks]
+        if key == self._shown:
+            return
+        self._shown = key
+        while len(self.wins) < len(marks):
+            self.wins.append(self._make())
+        for w, m in zip(self.wins, marks):
+            self._place(w, m)
+        for w in self.wins[len(marks):]:
+            if w["geo"] is not None:
+                w["geo"] = None
+                w["top"].geometry("10x10" + OFFSCREEN)
+
+    def clear(self) -> None:
+        self.show([])
+
+    def keep_on_top(self) -> None:
+        for w in self.wins:
+            if w["geo"] is not None:
+                overlay.keep_topmost(overlay.root_hwnd(w["top"]))
+
+    def _place(self, w: dict, m) -> None:
+        x, y, ww, hh = m.rect
+        t = max(2, round(hh / 16)) + (1 if m.kind == "watch" else 0)  # 线宽：按图标大小，金框粗一点
+        g = max(1, round(hh / 24))  # 框和图标之间留一点缝，不挡住图标
+        geo = (int(round(ww)) + 2 * (g + t), int(round(hh)) + 2 * (g + t),
+               int(round(x)) - g - t, int(round(y)) - g - t)
+        color = MARK_COLOR.get(m.kind, C["info"])
+        if w["geo"] == (geo, color):
+            return
+        W, H, X, Y = geo
+        top, cv = w["top"], w["cv"]
+        cv.configure(width=W, height=H)
+        cv.delete("all")
+        cv.create_rectangle(t / 2, t / 2, W - t / 2, H - t / 2, outline=color, width=t)
+        top.geometry(f"{W}x{H}+{X}+{Y}")
+        # 先让 Tk 把新位置真正应用到窗口上，再调整层级：在这之前调 SetWindowPos，Tk 会收到旧位置的通知，
+        # 把还没应用的新位置覆盖掉，框就留在屏幕外了
+        top.update_idletasks()
+        w["geo"] = (geo, color)
+        overlay.keep_topmost(overlay.root_hwnd(top))
+
+
 class Floater:
     def __init__(self, app, open_details, cfg: dict, save_cfg=None, log=print, use_hotkeys: bool = True):
         overlay.set_dpi_aware()
@@ -264,6 +364,10 @@ class Floater:
         self._build_icon()
         self._build_panel()
         self._build_tip()
+        # 商店读屏（app.shop_watch 由 run.py 设置）：给关注的物品和缺的配件在游戏商店里画框
+        self.shop = getattr(app, "shop_watch", None)
+        self.marks = ShopMarks(self.root) if self.shop is not None else None
+        self._marks_state = None
         self.hk = hotkeys.Hotkeys(cfg.get("hotkeys"), log=log) if use_hotkeys else None
         if self.hk and hasattr(app, "hotkeys"):
             app.hotkeys = self.hk.status
@@ -822,6 +926,10 @@ class Floater:
     # ---------------------------------------------------------------- 刷新
     def refresh(self, force: bool = False):
         adv = self.app.advice()
+        if self.shop is not None:
+            self.shop.update(adv)
+            if self._marks_state and self._marks_state[1]:
+                adv["shop_seen"] = seen_summary(self.shop.snapshot()[1])
         s = adv.setdefault("settings", {})
         s["click_through"] = self._click_through
         if self.hk:
@@ -840,10 +948,25 @@ class Floater:
         if self.panel_open:
             self._render_panel()
 
+    def _sync_marks(self, f: dict):
+        """把读屏的结果画到游戏上。关掉设置、按快捷键隐藏、切出游戏时立刻撤掉框。"""
+        on = bool(f.get("shop_marks", True)) and not self._hidden_user
+        self.shop.enabled = on
+        ver, marks = self.shop.snapshot()
+        if marks and on and overlay.foreground_dota() is None and overlay.IS_WIN:
+            on = False  # 读屏线程最多一秒后才发现切出了游戏，这里先撤
+        state = (ver, on)
+        if state != self._marks_state:
+            self._marks_state = state
+            self.marks.show(marks if on else [])
+            self.refresh()  # 面板里「商店里能买」那一行跟着变
+
     def _tick(self):
         if self._stop:
             if self.hk:
                 self.hk.close()
+            if self.shop is not None:
+                self.shop.stop()
             self.root.destroy()
             return
         now = time.time()
@@ -858,6 +981,8 @@ class Floater:
             if auto != self._hidden_auto:
                 self._hidden_auto = auto
                 self._apply_visibility()
+            if self.shop is not None:
+                self._sync_marks(f)
             v = self.app.version
             if v != self._seen or now - self._last_refresh >= 2:
                 self._seen, self._last_refresh = v, now
@@ -869,6 +994,8 @@ class Floater:
                     overlay.keep_topmost(self.panel_hwnd)
                 if self._tip_item:
                     overlay.keep_topmost(self.tip_hwnd)
+                if self.marks is not None:
+                    self.marks.keep_on_top()
         except Exception as e:  # noqa: BLE001 - 刷新出错不能让图标消失
             if not self._err_logged:
                 self._err_logged = True

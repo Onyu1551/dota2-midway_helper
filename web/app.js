@@ -346,6 +346,10 @@ function renderSettings(adv) {
       只在 Dota 2 在前台时显示悬浮图标（切到别的窗口时自动隐藏，没开游戏时照常显示）</label>
     <label class="opt"><input type="checkbox" data-setting="click_through"${s.click_through ? ' checked' : ''}>
       面板鼠标穿透（点击和悬停都落到游戏上；点圆标或按快捷键恢复）</label>`;
+  if (s.shop_marks_available) {
+    html += `<label class="opt"><input type="checkbox" data-setting="shop_marks"${s.shop_marks ? ' checked' : ''}>
+      在游戏商店里画框：金框是关注的物品，青框是它们还缺的配件和中间件（读屏幕画面认图标，不读游戏内存）</label>`;
+  }
   html += keys.length
     ? `<div class="sub">快捷键（游戏里也能用，可以在 data/config.json 的 hotkeys 里改）</div>${keys.map(k =>
       `<div class="aug-row"><span class="label">${esc(k.keys)}</span><span class="${k.ok ? '' : 'no'}">${esc(k.label)}${k.ok ? '' : '（注册失败，可能被其他程序占用）'}</span></div>`).join('')}`
