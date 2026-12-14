@@ -37,6 +37,11 @@ GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
 5. 第一次启动会从本机游戏文件提取数据，并在 Dota 2 目录里写入 GSI 配置文件。
    之后重启一次 Dota 2，进入迷乱奇境，屏幕边上的圆标就会自动刷新。
 
+助手没有命令行窗口（不会在游戏里弹出黑框，任务栏里也没有它），屏幕边上的圆标就是它。
+关闭助手：点圆标展开面板，点面板上的「退出」。启动失败时会弹出对话框说明原因。
+想看自检结果：在本文件夹的地址栏输入 cmd 回车，再运行 MidwayHelper.exe --check，结果显示在这个命令行窗口里
+（会接在提示符后面显示，显示完按一下回车）。同样的内容也写在 logs\\helper.log 里。
+
 快捷键：Ctrl+Alt+F9 展开/收起面板，Ctrl+Alt+F10 隐藏/显示，Ctrl+Alt+F11 鼠标穿透。
 需要先在游戏里进入过一次迷乱奇境（活动文件要先下载到本机）。
 
@@ -44,7 +49,7 @@ GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
 告诉你具体原因（比如启动选项拼错了、用了全角符号、改完没重启游戏）。
 启动选项要一字不差地写 -gamestateintegration（英文半角）；进游戏后圆标变绿就说明没问题。
 
-出了问题想反馈：把本文件夹 logs\\ 里的 helper.log（运行日志，命令行窗口里显示过的内容和报错都在里面）
+出了问题想反馈：把本文件夹 logs\\ 里的 helper.log（运行日志，启动信息、连接诊断和报错都在里面）
 和 gsi_events.log 发给作者。这两个文件里没有令牌，Steam 账号只显示后 4 位；
 同一个文件夹里的 last_gsi.json、last_gsi_ingame.json 有你的 SteamID 和游戏昵称，不要公开贴出来。
 
@@ -70,7 +75,10 @@ def build(py: str) -> str:
         raise SystemExit(f"缺少 {META_STATS}（选取率参考数据），先运行 tools/build_meta_stats.py 生成。")
     print("打包中（约一分钟）…")
     subprocess.check_call([
-        py, "-m", "PyInstaller", "--noconfirm", "--clean", "--console", "--name", NAME,
+        py, "-m", "PyInstaller", "--noconfirm", "--clean", "--name", NAME,
+        # 无控制台程序：双击时根本不创建命令行窗口，游戏里不会弹出黑框，也不占任务栏和 Alt+Tab。
+        # 输出写进 logs/helper.log；从终端带 --check 等参数运行时挂到那个终端上显示（midway/console.py）
+        "--noconsole",
         "--add-data", f"{os.path.join(ROOT, 'web')}{os.pathsep}web",
         # 选取率参考数据（paths.META_STATS_JSON 在打包资源的 midway/ 下面找它）
         "--add-data", f"{META_STATS}{os.pathsep}midway",

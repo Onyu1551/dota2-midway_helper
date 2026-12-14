@@ -1,5 +1,6 @@
-"""运行日志 logs/helper.log：命令行窗口里显示的内容（启动信息、连接诊断、报错）同时写进这个文件，
-每行前面加上时间。出问题时把它发给作者就能看到发生了什么。
+"""运行日志 logs/helper.log：启动信息、连接诊断、报错同时写进这个文件，每行前面加上时间。
+出问题时把它发给作者就能看到发生了什么。平时没有命令行窗口（免安装版和 启动助手.bat 都是无黑框运行），
+这时所有输出只写进这个文件。
 
 文件超过 1 MB 时，启动时改名成 helper.log.old，只保留上一份。不写令牌，用户目录写成 %USERPROFILE%，
 Steam 账号只显示后 4 位（gsi.account_label）；写不了文件时程序照常运行。
@@ -55,7 +56,27 @@ class Tee:
             except (OSError, ValueError):
                 pass
 
-    def __getattr__(self, name):  # encoding、isatty 等交给原来的输出
+    # 没有命令行窗口时（pythonw、无控制台的免安装版）原来的输出是 None：下面几个常用属性给出安全的值
+    @property
+    def encoding(self) -> str:
+        return getattr(self._stream, "encoding", None) or "utf-8"
+
+    @property
+    def errors(self) -> str:
+        return getattr(self._stream, "errors", None) or "replace"
+
+    def isatty(self) -> bool:
+        try:
+            return bool(self._stream is not None and self._stream.isatty())
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def writable(self) -> bool:
+        return True
+
+    def __getattr__(self, name):  # 其他属性交给原来的输出
+        if self._stream is None:
+            raise AttributeError(name)
         return getattr(self._stream, name)
 
 
@@ -82,7 +103,8 @@ def header() -> str:
 
 
 def start() -> str | None:
-    """把 stdout、stderr 同时写进 logs/helper.log（未捕获的报错也会进去）。返回日志路径；写不了时返回 None。"""
+    """把 stdout、stderr 同时写进 logs/helper.log（未捕获的报错也会进去）。返回日志路径；写不了时返回 None。
+    原来的 stdout / stderr 是 None（没有命令行窗口）时只写文件。"""
     f, path = open_log(paths.LOG_DIR)
     if f is None:
         return None

@@ -7,6 +7,9 @@
   python run.py --update-tujian 重新下载图鉴数据（英雄商店池 / 强化）
   python run.py --rebuild       强制重新从游戏文件提取物品数据
   python run.py --lan           允许同一局域网的手机/平板打开详情页
+
+平时没有命令行窗口：免安装版是无控制台程序，启动助手.bat 用 pythonw 启动；输出都写进 logs/helper.log，
+点悬浮面板上的「退出」关闭助手。在终端里带 --check 等参数运行时，结果照常显示在终端里。
 """
 from __future__ import annotations
 
@@ -18,8 +21,8 @@ import threading
 import time
 import traceback
 
-from midway import (__version__, advisor, config, diagnose, gamedata, gsi, metastats, overlay, paths, runlog, server,
-                    shopwatch, tujian)
+from midway import (__version__, advisor, config, console, diagnose, gamedata, gsi, metastats, overlay, paths, runlog,
+                    server, shopwatch, tujian)
 from midway.icons import IconStore
 from midway.progress import Progress
 from midway.watchlist import Watchlist
@@ -34,7 +37,7 @@ def lan_ip() -> str | None:
         return None
 
 
-def run_floater(app: server.App, url: str, cfg: dict, minimize_console: bool) -> bool:
+def run_floater(app: server.App, url: str, cfg: dict) -> bool:
     """显示悬浮图标并阻塞到它被关闭。tkinter 不可用时返回 False。"""
     try:
         import tkinter
@@ -61,29 +64,47 @@ def run_floater(app: server.App, url: str, cfg: dict, minimize_console: bool) ->
         ok = [f"{k['keys']} {k['label']}" for k in fl.hk.status.values() if k["ok"]]
         if ok:
             print("快捷键（游戏里也能用）：" + "；".join(ok))
-    if minimize_console:
-        overlay.minimize_console()
+    hide_console()
     fl.run()
     return True
 
 
-def main() -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="replace", line_buffering=True)
+def hide_console() -> str:
+    """悬浮图标出来后处理命令行窗口：只隐藏专门给本进程开的窗口，用户自己打开的终端不动。"""
+    state = console.hide()
+    if state == "hidden":
+        print("命令行窗口已隐藏（不在任务栏里，游戏里也不会弹出来）。点面板上的「退出」关闭助手。")
+    elif state == "shared":
+        print("在你自己打开的终端里运行：不隐藏这个窗口。关掉它或按 Ctrl+C 也会关闭助手。")
+    return state
+
+
+ERRORS: list[str] = []  # 启动失败的原因，没有终端可显示时用对话框告诉用户
+
+
+def fail(msg: str) -> int:
+    print(f"[错误] {msg}")
+    ERRORS.append(msg)
+    return 1
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="迷乱奇境实时出装助手")
     ap.add_argument("--port", type=int, help=f"本地端口（默认 {config.DEFAULT_PORT}）")
     ap.add_argument("--lan", action="store_true", help="允许局域网设备访问详情页")
     ap.add_argument("--no-float", action="store_true", help="不显示悬浮图标，改为打开网页小窗")
     ap.add_argument("--no-browser", action="store_true", help="配合 --no-float：不自动打开网页小窗")
-    ap.add_argument("--minimize-console", action="store_true", help="悬浮图标出现后把命令行窗口最小化")
+    # 旧版 启动助手.bat 和快捷方式会带这个参数，保留着不报错。现在专门给助手开的命令行窗口总会自动隐藏
+    ap.add_argument("--minimize-console", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--rebuild", action="store_true", help="强制重新提取游戏物品数据")
     ap.add_argument("--update-tujian", action="store_true", help="重新下载图鉴数据")
     ap.add_argument("--check", action="store_true", help="只做自检后退出")
-    args = ap.parse_args()
-    if paths.FROZEN and overlay.own_console():
-        args.minimize_console = True  # 双击 exe：和 启动助手.bat 一样，悬浮图标出来后把命令行窗口最小化
+    return ap.parse_args(argv)
 
-    log_path = runlog.start()  # 之后命令行里显示的内容（含报错）同时写进 logs/helper.log
+
+def main(argv: list[str] | None = None, headless: bool = False, log_path: str | None = None) -> int:
+    """headless：没有终端可显示输出（双击无控制台的 exe、pythonw 启动），输出只进 logs/helper.log。"""
+    args = parse_args(argv)
     print(f"== 迷乱奇境实时出装助手 v{__version__} ==")
     if log_path:
         print(f"运行日志：{log_path}（出问题时把它发给作者）")
@@ -94,8 +115,7 @@ def main() -> int:
     try:
         data = gamedata.load_or_build(force=args.rebuild)
     except FileNotFoundError as e:
-        print(f"[错误] {e}")
-        return 1
+        return fail(str(e))
     if args.update_tujian:
         try:
             tj = tujian.update()
@@ -145,6 +165,8 @@ def main() -> int:
         print(f"[提示] {note}" if note else
               f"Dota 2 显示模式：{overlay.DISPLAY_NAMES.get(display, display)}（无边框窗口和窗口化都支持）。")
     if args.check:
+        if headless:  # 双击带 --check 的快捷方式：没有终端，告诉用户结果在哪
+            console.message_box(f"自检完成，结果写在运行日志里：\n{log_path or paths.LOG_DIR}", error=False)
         return 0
 
     prog = Progress(paths.PROGRESS_JSON, data.get("achievements"), data["items"], name_of=cat.cn)
@@ -171,8 +193,7 @@ def main() -> int:
     try:
         httpd, stop = server.serve(app, host, cfg["port"])
     except OSError as e:
-        print(f"[错误] 端口 {cfg['port']} 无法使用（{e}）。可能助手已经在运行了。")
-        return 1
+        return fail(f"端口 {cfg['port']} 无法使用（{e}）。可能助手已经在运行了。")
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
     threading.Thread(target=app.run_diagnosis, kwargs={"force": True}, daemon=True).start()
     print(f"详情页地址：{url}")
@@ -183,14 +204,12 @@ def main() -> int:
     print("进入迷乱奇境后会自动刷新。")
 
     try:
-        if args.no_float or not run_floater(app, url, cfg, args.minimize_console):
-            if not args.no_browser:
-                print(f"已用 {overlay.open_window(url)} 打开网页小窗。按 Ctrl+C 退出。")
-            while True:
-                time.sleep(1)
+        if args.no_float or not run_floater(app, url, cfg):
+            web_window(url, args.no_browser, headless)
     except KeyboardInterrupt:
         pass
     finally:
+        # 面板上的「退出」、Ctrl+C、关掉对话框都走到这里：停掉 HTTP 服务和后台刷新，其余后台线程都是 daemon，随进程结束
         stop.set()
         httpd.shutdown()
         httpd.server_close()
@@ -198,14 +217,70 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def web_window(url: str, no_browser: bool, headless: bool) -> None:
+    """不用悬浮图标时：打开网页小窗，阻塞到用户要求退出。
+    没有命令行窗口时没法按 Ctrl+C，改为显示一个对话框，点「确定」就关闭助手，不会留下看不见、关不掉的进程。"""
+    how = None if no_browser else overlay.open_window(url)
+    if how:
+        print(f"已用 {how} 打开网页小窗。")
+    if headless:
+        head = f"已改用网页小窗：\n{url}" if how else f"详情页地址：\n{url}"
+        console.message_box(f"悬浮图标没有显示（加了 --no-float，或者 Tk 用不了，原因见运行日志），{head}\n\n"
+                            "助手正在运行，点「确定」关闭助手。", error=False)
+        return
+    print("按 Ctrl+C 退出。")
+    while True:
+        time.sleep(1)
+
+
+def prepare_output(argv: list[str]) -> tuple[bool, str | None]:
+    """启动时先安排好输出去哪，返回 (headless, 日志路径)。
+    无控制台运行（双击 exe、pythonw）时 stdout / stderr 是 None：带 --check 等参数从终端运行的，挂到那个终端上显示；
+    其余情况只写日志（headless）。"""
+    if console.no_output() and console.wants_terminal(argv):
+        console.attach_parent()
+    headless = console.no_output()
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(errors="replace", line_buffering=True)
+        except (OSError, ValueError):
+            pass
+    log_path = runlog.start()  # 之后显示的内容（含报错）同时写进 logs/helper.log
+    console.fill_streams()  # 日志也打不开时，剩下的 None 换成丢弃输出的对象，print 和报错输出都不会出错
+    return headless, log_path
+
+
+def failure_text(code: int, log_path: str | None) -> str:
+    reason = "\n".join(ERRORS[-3:]) or f"启动失败（退出码 {code}）。"
+    where = log_path or paths.LOG_DIR
+    return f"迷乱奇境助手没能启动：\n\n{reason}\n\n详细信息见运行日志：\n{where}\n出了问题想反馈时，把这个文件发给作者。"
+
+
+def entry(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    headless, log_path = prepare_output(argv)
     try:
-        code = main()
-    except Exception:  # noqa: BLE001
-        if not paths.FROZEN:
-            raise
-        traceback.print_exc()
+        code = main(argv, headless, log_path)
+    except SystemExit as e:  # argparse：--help 正常退出，参数写错时退出码 2（错误说明已经写进日志）
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        if code:
+            ERRORS.append("命令行参数写错了：" + " ".join(argv))
+    except Exception as e:  # noqa: BLE001
+        if not (paths.FROZEN or headless):
+            raise  # 源码在终端里运行：照常显示完整报错
+        traceback.print_exc()  # 写进日志
+        ERRORS.append(f"启动时出错：{e!r}")
         code = 1
-    if code and paths.FROZEN and overlay.own_console():
-        input("按回车键关闭窗口…")  # 双击 exe 出错时，窗口不会一闪而过
-    sys.exit(code)
+    if code:
+        if headless:
+            console.message_box(failure_text(code, log_path))  # 没有窗口可显示：不会一声不响地退出
+        elif console.own_console() and not console.hidden:
+            try:
+                input("按回车键关闭窗口…")  # 专门给助手开的窗口（双击 run.py）出错时，不会一闪而过
+            except (EOFError, OSError, RuntimeError):
+                pass
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(entry())
