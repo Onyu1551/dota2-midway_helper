@@ -27,8 +27,12 @@ ROW_W, ROW_H = 62.0, 45.0  # 配件图标
 ROW_TOP, ROW_BOTTOM = 294.0, 900.0  # 第一行配件图标的上边；往下找到这里为止
 LIM_DX = 219.0  # 右边「限时特惠」卡片的图标中心，相对最后一栏成品图标中心的横向偏移（图标和配件图标一样大）
 LIM_TOP, LIM_BOTTOM = 300.0, 760.0
+# 有好几条限时特惠时图标变小（游戏样式表：.MultipleLimitedTimeOffers .OfferItemImage 高 36px，单条 46px），
+# 比 _refine 能调的 ±9% 差得多，所以这一列按两种大小都找。图标在卡片里靠左，两种大小左边对齐
+LIM_SMALL_H = 36.0
 Y_PAD = 10.0  # 成品图标纵向容差
 EDGE = 8.0  # 截图时在图标外多留的边
+MAX_COLS = 6  # 商店最多几栏（基础 3 栏，祝福能加栏位）
 
 # ---- 认图 ----
 GW, GH = 16, 12  # 签名网格
@@ -36,6 +40,12 @@ MATCH = 0.80  # 认定是这件物品的最低分
 NEAR = 0.55  # 粗搜时进入细化的最低分
 KEEP = 0.72  # 记住的配件行再核对时的最低分，低于它就重新找
 TIE = 0.015  # 分数差这么一点以内算分不出来（图标相同），这时优先认成关注的或缺的物品
+# 相关系数不管明暗，所以另外比一下明暗和鲜艳程度（都是相对游戏文件里的图标）。游戏样式表里：
+#   已拥有的配件行 .ItemComponent.OwnedItem 亮度 0.15；买过的限时特惠 .LimitedTimeOffer.Bought 亮度 0.4 + 灰色罩；
+#   买不起的 .CantAfford 图标亮度 0.7（照样画框：攒够钱就能买）
+LUM_MIN = 0.45  # 亮度低于原图标的这个比例：已拥有 / 已买，不画框
+SAT_MIN = 0.45  # 鲜艳程度（彩度 / 亮度）低于原图标的这个比例：被灰色罩住，不画框
+SAT_REF_MIN = 0.12  # 原图标本身就接近灰色时（彩度 / 亮度低于这个值）不比鲜艳程度
 ACT_MIN = 24  # 活动度阈值：相邻采样行平均亮度差（R+2G+B，0~1020）
 FULL_EVERY = 1.5  # 没找到商店时，全宽搜索的最短间隔（秒）
 
@@ -86,6 +96,26 @@ class Image:
                 out.append(d[a + bi] + d[a2 + bi] + d[b + bi] + d[b2 + bi])
         return _normalize(out)
 
+    def tone(self, x: float, y: float, w: float, h: float) -> tuple[float, float] | None:
+        """矩形（窗口坐标）在和签名相同的取样点上的平均亮度和平均彩度（最大通道减最小通道），0~255。越界返回 None。"""
+        x, y = x - self.ox, y - self.oy
+        if x < 0 or y < 0 or x + w > self.w or y + h > self.h or w < GW or h < GH:
+            return None
+        d, bpp, stride = self.data, self.bpp, self.w * self.bpp
+        ri, gi, bi = self.ri, self.gi, self.bi
+        xs = [min(int(x + (i + 0.5) * w / GW - 0.5), self.w - 2) * bpp for i in range(GW)]
+        cells = []
+        for j in range(GH):
+            o0 = min(int(y + (j + 0.5) * h / GH - 0.5), self.h - 2) * stride
+            o1 = o0 + stride
+            for ox in xs:
+                a, b = o0 + ox, o1 + ox
+                a2, b2 = a + bpp, b + bpp
+                cells.append(((d[a + ri] + d[a2 + ri] + d[b + ri] + d[b2 + ri]) / 4,
+                              (d[a + gi] + d[a2 + gi] + d[b + gi] + d[b2 + gi]) / 4,
+                              (d[a + bi] + d[a2 + bi] + d[b + bi] + d[b2 + bi]) / 4))
+        return _tone(cells)
+
     def lum_rows(self, ys: list, x0: int, x1: int) -> list[list[int]]:
         """若干行（窗口坐标）在 [x0, x1) 里每个像素的亮度近似 R+2G+B。"""
         x0, x1 = max(int(x0) - self.ox, 0), min(int(x1) - self.ox, self.w)
@@ -125,8 +155,18 @@ def score(a: tuple | None, b: tuple | None) -> float:
     return sum(map(operator.mul, a, b))
 
 
-def icon_sig(w: int, h: int, rgba: bytes) -> tuple | None:
-    """物品图标（RGBA）的签名：按格子做面积平均；半透明的地方按压在黑底上算。"""
+def _tone(cells: list) -> tuple[float, float]:
+    """格子颜色 [(r, g, b), …] → (平均亮度, 平均彩度)。"""
+    lum = chroma = 0.0
+    for r, g, b in cells:
+        lum += 0.299 * r + 0.587 * g + 0.114 * b
+        chroma += max(r, g, b) - min(r, g, b)
+    n = len(cells) or 1
+    return lum / n, chroma / n
+
+
+def icon_cells(w: int, h: int, rgba: bytes) -> list[tuple[float, float, float]]:
+    """物品图标（RGBA）按 GW×GH 格子做面积平均的颜色（0~255）；半透明的地方按压在黑底上算。"""
     out = []
     for j in range(GH):
         y0 = j * h // GH
@@ -143,9 +183,18 @@ def icon_sig(w: int, h: int, rgba: bytes) -> tuple | None:
                     g += rgba[o + 1] * a
                     b += rgba[o + 2] * a
                     n += 1
-            k = 4 / (255 * n)  # 和屏幕签名一样是 4 个像素之和的量级
-            out += (r * k, g * k, b * k)
-    return _normalize(out)
+            k = 1 / (255 * n)
+            out.append((r * k, g * k, b * k))
+    return out
+
+
+def icon_sig(w: int, h: int, rgba: bytes) -> tuple | None:
+    """物品图标的签名，和屏幕签名一样按「4 个像素之和」的量级算。"""
+    return _normalize([v * 4 for cell in icon_cells(w, h, rgba) for v in cell])
+
+
+def icon_tone(w: int, h: int, rgba: bytes) -> tuple[float, float]:
+    return _tone(icon_cells(w, h, rgba))
 
 
 def png_rgba(data: bytes) -> tuple[int, int, bytes]:
@@ -225,25 +274,38 @@ def png_rgba(data: bytes) -> tuple[int, int, bytes]:
 
 
 class Templates:
-    """物品图标签名缓存：物品名 → 签名。load(name) 返回 (宽, 高, RGBA) 或 None。线程安全。"""
+    """物品图标缓存：物品名 → (签名, 明暗)。load(name) 返回 (宽, 高, RGBA) 或 None。线程安全。"""
 
     def __init__(self, load):
         self._load = load
-        self._sigs: dict[str, tuple | None] = {}
+        self._items: dict[str, tuple] = {}
         self._lock = threading.Lock()
 
-    def get(self, name: str) -> tuple | None:
+    def _entry(self, name: str) -> tuple:
         with self._lock:
-            if name in self._sigs:
-                return self._sigs[name]
+            got = self._items.get(name)
+        if got is not None:
+            return got
         try:
-            got = self._load(name)
-            sig = icon_sig(*got) if got else None
+            icon = self._load(name)
+            if icon:
+                cells = icon_cells(*icon)
+                got = (_normalize([v * 4 for cell in cells for v in cell]), _tone(cells))
+            else:
+                got = (None, None)
         except (OSError, ValueError, KeyError, zlib.error):
-            sig = None
+            got = (None, None)
         with self._lock:
-            self._sigs[name] = sig
-        return sig
+            self._items[name] = got
+        return got
+
+    def get(self, name: str) -> tuple | None:
+        """签名；拿不到图标时返回 None。"""
+        return self._entry(name)[0]
+
+    def tone(self, name: str) -> tuple[float, float] | None:
+        """原图标的 (平均亮度, 平均彩度)。"""
+        return self._entry(name)[1]
 
 
 # ---------------------------------------------------------------- 识别
@@ -253,6 +315,8 @@ class Hit:
     name: str
     score: float
     rect: tuple  # (x, y, w, h)，游戏窗口坐标
+    lum: float = 1.0  # 亮度 / 原图标亮度
+    sat: float | None = None  # 鲜艳程度 / 原图标鲜艳程度；原图标接近灰色时不比，为 None
 
 
 @dataclass
@@ -263,6 +327,14 @@ class Offer:
     rect: tuple
     rows: list = field(default_factory=list)  # [Hit]
     kind: str = "offer"
+    lum: float = 1.0
+    sat: float | None = None
+
+
+def faded(hit) -> bool:
+    """暗到原来的一半以下（已拥有的配件行、买过的限时特惠），或者被灰色罩住：这时不画框。
+    买不起的图标只暗到 0.7，不算。"""
+    return hit.lum < LUM_MIN or (hit.sat is not None and hit.sat < SAT_MIN)
 
 
 def _runs(vals: list, thr: float, min_len: float, max_gap: int) -> list[tuple[int, int]]:
@@ -308,6 +380,7 @@ class Scanner:
         self.rows: dict[tuple, list] = {}  # (成品名, 栏) → 配件行
         self.prefer: frozenset = frozenset()
         self._last_full = -1e9
+        self._last_probe = -1e9
 
     def reset(self) -> None:
         self.cols, self.rows = [], {}
@@ -324,14 +397,19 @@ class Scanner:
             self.prefer, self.rows = prefer, {}
         s = H / 1080.0
         if self.cols:
-            img = self._grab_columns(grab, s, self.cols, bool(limited))
+            # 隔一会儿顺便看看记住的栏两边还有没有栏：第一次全宽搜索时，被鼠标悬停的说明挡住的那栏就漏掉了
+            sides = now - self._last_probe >= FULL_EVERY and len(self.cols) < MAX_COLS
+            img = self._grab_columns(grab, s, self.cols, bool(limited), wide=sides)
             offers = self._check_cached(img, s, names) if img is not None else []
             if offers:
+                if sides:
+                    self._last_probe = now
+                self._recover(img, s, names, offers, sides)
                 self._fill_rows(img, s, offers, parts_of, limited)
                 return offers
         if now - self._last_full < FULL_EVERY:
             return []
-        self._last_full = now
+        self._last_full = self._last_probe = now
         offers = self._full_search(grab, W, s, names)
         self.cols = [o.rect for o in offers]
         if offers:
@@ -342,15 +420,17 @@ class Scanner:
 
     # ---- 截图范围 ----
     @staticmethod
-    def _grab_columns(grab, s: float, cols: list[tuple], limited: bool):
-        """一次截下这些栏的成品图标、配件列，以及右边的限时特惠。"""
-        e = EDGE * s
-        x0 = min(c[0] + c[2] / 2 + (ROW_DX - ROW_W / 2) * s for c in cols) - e
-        x1 = max(c[0] + c[2] for c in cols) + e
+    def _grab_columns(grab, s: float, cols: list[tuple], limited: bool, wide: bool = False):
+        """一次截下这些栏的成品图标、配件列，以及右边的限时特惠。wide 时左右各多截一个栏距
+        （右边补出一栏时，限时特惠也跟着右移一个栏距，一起截进来）。"""
+        extra = COL_PITCH * s if wide else 0.0
+        x0 = min(c[0] + c[2] / 2 + (ROW_DX - ROW_W / 2) * s for c in cols) - extra
+        x1 = max(c[0] + c[2] for c in cols) + extra
         if limited:
-            x1 = max(x1, max(c[0] + c[2] / 2 for c in cols) + (LIM_DX + ROW_W / 2) * s + e)
-        y0, y1 = (FINAL_Y - Y_PAD) * s - e, ROW_BOTTOM * s + e
-        return grab(int(x0), int(y0), int(x1 - x0) + 1, int(y1 - y0) + 1)
+            x1 = max(x1, max(c[0] + c[2] / 2 for c in cols) + extra + (LIM_DX + ROW_W / 2) * s)
+        e = EDGE * s
+        y0, y1 = (FINAL_Y - Y_PAD - EDGE) * s, (ROW_BOTTOM + EDGE) * s
+        return grab(int(x0 - e), int(y0), int(x1 - x0 + 2 * e) + 1, int(y1 - y0) + 1)
 
     # ---- 成品 ----
     def _best(self, sig, names) -> tuple[float, str | None]:
@@ -413,6 +493,30 @@ class Scanner:
                 out.append(Offer(hit.name, hit.score, hit.rect))
         return out
 
+    def _recover(self, img: Image, s: float, names, offers: list[Offer], sides: bool) -> None:
+        """按栏距补上漏掉的栏：记住的栏之间隔了两个栏距以上时看中间的空位；sides 时再看最左、最右再往外一栏。
+        找到的加进 offers 和 self.cols。"""
+        pitch = COL_PITCH * s
+        cols = sorted(self.cols, key=lambda r: r[0])
+        cands = []
+        for a, b in zip(cols, cols[1:]):
+            gap = round((b[0] - a[0]) / pitch)
+            cands += [(a[0] + j * pitch, a[1], a[2], a[3]) for j in range(1, gap)]
+        if sides:
+            cands += [(cols[0][0] - pitch, *cols[0][1:]), (cols[-1][0] + pitch, *cols[-1][1:])]
+        added = False
+        for rect in cands:
+            if len(self.cols) >= MAX_COLS:
+                break
+            hit = self._classify(img, rect, names, s)
+            if hit and not any(abs(hit.rect[0] - c[0]) < pitch / 2 for c in self.cols):
+                self.cols.append(hit.rect)
+                offers.append(Offer(hit.name, hit.score, hit.rect))
+                added = True
+        if added:
+            self.cols.sort(key=lambda r: r[0])
+            offers.sort(key=lambda o: o.rect[0])
+
     def _full_search(self, grab, W: int, s: float, names) -> list[Offer]:
         fw, fh, pad = FINAL_W * s, FINAL_H * s, Y_PAD * s
         y_top = FINAL_Y * s
@@ -462,33 +566,66 @@ class Scanner:
         if limited and offers:
             cx = max(o.rect[0] + o.rect[2] / 2 for o in offers) + LIM_DX * s
             for h in cached_or(("限时特惠", int(cx // bucket)),
-                               lambda: self._column(img, s, cx, LIM_TOP, LIM_BOTTOM, limited)):
+                               lambda: self._column(img, s, cx, LIM_TOP, LIM_BOTTOM, limited, (ROW_H, LIM_SMALL_H))):
                 offers.append(Offer(h.name, h.score, h.rect, kind="limited"))
         self.rows = keep
+        # 明暗每次都重新量：买下配件后图标不动、只是变暗，相关系数看不出来
+        for o in offers:
+            self._shade(img, o)
+            for r in o.rows:
+                self._shade(img, r)
 
-    def _column(self, img: Image, s: float, cx: float, top: float, bottom: float, names) -> list[Hit]:
-        """在中心横坐标为 cx 的一列里，从上（1080 高度下的 top）往下找配件大小的图标，只认 names 里的物品。"""
+    def _shade(self, img: Image, hit) -> None:
+        """量一下 hit 现在比原图标暗多少、灰多少（见 faded）。"""
+        ref, got = self.t.tone(hit.name), img.tone(*hit.rect)
+        if not ref or not got or ref[0] < 1.0:
+            hit.lum, hit.sat = 1.0, None
+            return
+        hit.lum = got[0] / ref[0]
+        ref_sat = ref[1] / ref[0]
+        hit.sat = got[1] / got[0] / ref_sat if ref_sat >= SAT_REF_MIN and got[0] >= 1.0 else None
+
+    def _column(self, img: Image, s: float, cx: float, top: float, bottom: float, names,
+                heights=(ROW_H,)) -> list[Hit]:
+        """从 1080 高度下的 top 往下找配件行那样的图标，只认 names 里的物品。图标左边对齐在 cx - ROW_W/2；
+        heights 是要试的图标高度（1080 高度下），每处挑分数最高的那个大小。"""
         names = [n for n in dict.fromkeys(names) if self.t.get(n) is not None]
         if not names:
             return []
-        rw, rh = ROW_W * s, ROW_H * s
-        x = cx - rw / 2
-        y, y_end = (top - 12) * s, bottom * s - rh
-        step = max(1.0, rh / 8)
+        left = cx - ROW_W * s / 2
         peaks = []
-        while y <= y_end:
-            v, who = self._best(img.sig(x, y, rw, rh), names)
-            if who and v >= NEAR:
-                peaks.append((v, y, who))
-            y += step
+        for hh in heights:
+            rh = hh * s
+            rw = rh * ROW_W / ROW_H
+            y, y_end = (top - 12) * s, bottom * s - rh
+            step = max(1.0, rh / 8)
+            while y <= y_end:
+                v, who = self._best(img.sig(left, y, rw, rh), names)
+                if who and v >= NEAR:
+                    peaks.append((v, y, who, rw, rh))
+                y += step
         peaks.sort(reverse=True)
+
+        def near(y0: float, h0: float, y1: float, h1: float) -> bool:
+            return abs(y0 - y1) < 0.8 * min(h0, h1)
+
+        # 同一处的粗搜结果归成一组，每组每种大小只细化分数最高的一个
+        groups: list[tuple[float, float, dict]] = []
+        for p in peaks:
+            g = next((g for g in groups if near(p[1], p[4], g[0], g[1])), None)
+            if g is None:
+                groups.append((p[1], p[4], {p[4]: p}))
+            else:
+                g[2].setdefault(p[4], p)
         out: list[Hit] = []
-        for v, py, who in peaks:
-            if any(abs(py - h.rect[1]) < rh * 0.8 for h in out):
-                continue
-            hit = self._refine(img, (x, py, rw, rh), who, max(1.0, s))
-            if hit.score >= MATCH and not any(abs(hit.rect[1] - h.rect[1]) < rh * 0.8 for h in out):
-                out.append(hit)
+        for _, _, by_size in groups:
+            best = None
+            for v, py, who, rw, rh in by_size.values():
+                hit = self._refine(img, (left, py, rw, rh), who, max(1.0, s))
+                if hit.score >= MATCH and (best is None or hit.score > best.score):
+                    best = hit
+            if best and not any(near(best.rect[1], best.rect[3], h.rect[1], h.rect[3]) for h in out):
+                out.append(best)
         out.sort(key=lambda h: h.rect[1])
         return out
 
@@ -553,11 +690,12 @@ def plan_marks(offers: list[Offer], needs: dict, name_of=None) -> list[Mark]:
 
     out = []
     for o in offers:
-        top = mark(o, "限时特惠" if o.kind == "limited" else "")
+        # 暗下去的（已拥有的配件行、买过的限时特惠）不画框
+        top = None if faded(o) else mark(o, "限时特惠" if o.kind == "limited" else "")
         if top:
             out.append(top)
         for r in o.rows:
-            m = mark(r, cn(o.name))
+            m = None if faded(r) else mark(r, cn(o.name))
             if m and (m.kind == "watch" or not top or not set(m.targets) <= set(top.targets)):
                 out.append(m)
     return out

@@ -114,7 +114,12 @@ class ServerTest(unittest.TestCase):
     def test_06_static_and_traversal(self):
         status, body = get(self.base + "/")
         self.assertEqual(status, 200)
-        self.assertIn("迷乱奇境助手", body.decode("utf-8"))
+        html = body.decode("utf-8")
+        self.assertIn("迷乱奇境助手", html)
+        # 「实用小技巧」卡片：和其他卡片一样点标题折叠（app.js 给所有 .card h2 绑定）
+        self.assertIn('<section class="card tips" id="sec-tips"><h2>实用小技巧</h2>', html)
+        for text in ("商店洗强化小技巧，百分百出纯净大炮", "把带邪异的恶魔刀锋丢地上", "用来合成极和大鞋"):
+            self.assertIn(text, html)
         self.assertEqual(get(self.base + "/static/app.js")[0], 200)
         for bad in ("/static/../run.py", "/static/..%2frun.py", "/static/"):
             with self.assertRaises(urllib.error.HTTPError) as cm:

@@ -6,8 +6,9 @@ import struct
 import tempfile
 import unittest
 import zlib
+from unittest import mock
 
-from midway import advisor, paths, shopscan, vtex
+from midway import advisor, overlay, paths, shopscan, vtex
 from midway.icons import IconStore
 from midway.shopwatch import ShopWatcher
 
@@ -25,7 +26,7 @@ def make_icon(seed: int, w: int = 88, h: int = 64) -> tuple[int, int, bytes]:
 
 
 NAMES = ["item_fa", "item_fb", "item_fc", "item_t", "item_lim", "item_x", "item_y", "item_z", "item_w", "item_v",
-         "item_q", "item_decoy"]
+         "item_q", "item_decoy", "item_lim2"]
 ICONS = {n: make_icon(i + 1) for i, n in enumerate(NAMES)}
 ICONS["item_fb_dc"] = ICONS["item_fb"]  # 活动版和原版用同一张图标
 
@@ -43,6 +44,7 @@ def gamedata():
         "item_fc": item("成品丙", 0, ["item_x", "item_v"]),
         "item_t": item("目标", 0, ["item_x", "item_q"], 100),
         "item_lim": item("特惠", 900),
+        "item_lim2": item("特惠二", 700),
         "item_decoy": item("别处的图标", 300),
     }
     for n, c in (("item_x", 500), ("item_y", 300), ("item_z", 400), ("item_w", 350), ("item_v", 200), ("item_q", 600)):
@@ -53,7 +55,7 @@ def gamedata():
                 items[p]["into"].append(name)
     pools = {"hero_t": {"npc": "npc_dota_hero_t", "items": ["item_fa", "item_fb", "item_fc", "item_t"],
                         "antiques": [], "souvenirs": [], "flex_souvenirs": []}}
-    shop = {"limited": {"items": ["item_lim"], "discount_pct": 20}}
+    shop = {"limited": {"items": ["item_lim", "item_lim2"], "discount_pct": 20}}
     return {"items": items, "heroes": {"npc_dota_hero_t": {"cn": "测试英雄", "en": "T"}}, "pools": pools, "shop": shop}
 
 
@@ -76,6 +78,24 @@ class Canvas:
 
     def image(self):
         return shopscan.Image(self.w, self.h, bytes(self.px), "rgb")
+
+    def shade(self, rect, bright: float, gray: bool = False):
+        """模拟游戏样式表的 brightness（乘亮度）和 wash-color: gray（变灰）。"""
+        x, y, w, h = rect
+        for yy in range(y, y + h):
+            for xx in range(x, x + w):
+                p = (yy * self.w + xx) * 3
+                r, g, b = self.px[p:p + 3]
+                if gray:
+                    r = g = b = 0.299 * r + 0.587 * g + 0.114 * b
+                self.px[p:p + 3] = bytes(min(255, int(c * bright + 0.5)) for c in (r, g, b))
+
+    def cover(self, rect):
+        """一块纯色挡住（比如鼠标悬停弹出的说明）。"""
+        x, y, w, h = rect
+        for yy in range(y - 2, y + h + 2):
+            p = (yy * self.w + x - 2) * 3
+            self.px[p:p + (w + 4) * 3] = bytes((90, 90, 96)) * (w + 4)
 
 
 def shop_canvas(decoy=True):
@@ -265,6 +285,117 @@ class ScannerTest(unittest.TestCase):
         for n in ("item_fa", "item_x", "item_lim", "item_t"):
             self.assertIn(n, names)
         self.assertEqual(self.parts_of("item_fa"), ["item_x", "item_y"])
+
+
+class HardeningTest(unittest.TestCase):
+    """按游戏样式表做的几处加固：变暗的不画框、漏掉的栏补回来、多条限时特惠的小图标、框不进截屏。"""
+
+    def setUp(self):
+        self.cat = advisor.Catalog(gamedata(), None)
+        self.parts_of = shopscan.parts_lookup(self.cat)
+        self.names = ["item_fa", "item_fb", "item_fc", "item_t", "item_decoy"]
+
+    def scan(self, sc, canvas, now, limited=("item_lim",)):
+        img = canvas.image()
+        return sc.scan(lambda *a: img.crop(*a), canvas.w, canvas.h, self.names, self.parts_of, now, list(limited))
+
+    def test_dimmed_rows_and_bought_offer_not_marked(self):
+        canvas, where = shop_canvas()
+        canvas.shade(where[("item_fa", "item_x")], 0.15)  # .ItemComponent.OwnedItem：已拥有
+        canvas.shade(where[("item_fc", "item_x")], 0.7)  # .CantAfford：买不起，照样要画
+        canvas.shade(where["item_lim"], 0.4, gray=True)  # .LimitedTimeOffer.Bought：买过了
+        sc = shopscan.Scanner(templates())
+        offers = self.scan(sc, canvas, 0.0)
+        by_col = {o.name: o for o in offers}
+        owned = next(r for r in by_col["item_fa"].rows if r.name == "item_x")
+        poor = next(r for r in by_col["item_fc"].rows if r.name == "item_x")
+        self.assertAlmostEqual(owned.lum, 0.15, delta=0.05)
+        self.assertAlmostEqual(poor.lum, 0.7, delta=0.07)
+        self.assertEqual([shopscan.faded(h) for h in (owned, poor)], [True, False])
+        self.assertFalse(shopscan.faded(by_col["item_fb"]))  # 没动过的照常
+        # 变灰以后相关系数也会掉，合成图标可能根本认不出来；认出来的话也必须算「暗了」。明暗规则单独量一下
+        if "item_lim" in by_col:
+            self.assertTrue(shopscan.faded(by_col["item_lim"]))
+        bought = shopscan.Hit("item_lim", 0.9, where["item_lim"])
+        sc._shade(canvas.image(), bought)
+        self.assertAlmostEqual(bought.lum, 0.4, delta=0.05)
+        self.assertLess(bought.sat, 0.1)
+        self.assertTrue(shopscan.faded(bought))
+        st = {"hero_name": "npc_dota_hero_t", "gold": 0, "abilities": [], "items": []}
+        needs = shopscan.needs_from_advice(advisor.analyze(self.cat, st, ["item_t", "item_lim"]))
+        marks = shopscan.plan_marks(offers, needs, self.cat.cn)
+        self.assertEqual([(m.kind, m.name, m.under) for m in marks], [("part", "item_x", "成品丙")])
+
+    def test_grey_wash_alone_is_caught_by_saturation(self):
+        canvas, where = shop_canvas()
+        canvas.shade(where["item_lim"], 1.0, gray=True)
+        hit = shopscan.Hit("item_lim", 0.9, where["item_lim"])
+        shopscan.Scanner(templates())._shade(canvas.image(), hit)
+        self.assertGreater(hit.lum, 0.8)  # 亮度没变
+        self.assertTrue(shopscan.faded(hit))  # 只是没颜色了
+        plain, where2 = shop_canvas()
+        ok = shopscan.Hit("item_lim", 0.9, where2["item_lim"])
+        shopscan.Scanner(templates())._shade(plain.image(), ok)
+        self.assertAlmostEqual(ok.lum, 1.0, delta=0.08)
+        self.assertAlmostEqual(ok.sat, 1.0, delta=0.15)
+        self.assertFalse(shopscan.faded(ok))
+
+    def test_gap_between_cached_columns_is_recovered(self):
+        hidden, where = shop_canvas()
+        hidden.cover(where["item_fb"])  # 第一次全宽搜索时中间那栏被挡住
+        sc = shopscan.Scanner(templates())
+        self.assertEqual([o.name for o in self.scan(sc, hidden, 0.0) if o.kind == "offer"], ["item_fa", "item_fc"])
+        clear, _ = shop_canvas()
+        offers = self.scan(sc, clear, 0.5)  # 走记住的位置：两栏之间隔了两个栏距，顺手看一下空位
+        self.assertEqual([o.name for o in offers if o.kind == "offer"], ["item_fa", "item_fb", "item_fc"])
+        self.assertEqual(len(sc.cols), 3)
+        fb = next(o for o in offers if o.name == "item_fb")
+        self.assertEqual([r.name for r in fb.rows], ["item_z", "item_w"])
+
+    def test_side_column_is_recovered(self):
+        hidden, where = shop_canvas()
+        hidden.cover(where["item_fc"])  # 最右边那栏被挡住
+        sc = shopscan.Scanner(templates())
+        self.assertEqual([o.name for o in self.scan(sc, hidden, 0.0) if o.kind == "offer"], ["item_fa", "item_fb"])
+        clear, _ = shop_canvas()
+        # 两边多截一个栏距去看，隔 FULL_EVERY 才做一次
+        self.assertEqual(len([o for o in self.scan(sc, clear, 0.5) if o.kind == "offer"]), 2)
+        offers = self.scan(sc, clear, 0.5 + shopscan.FULL_EVERY)
+        self.assertEqual([o.name for o in offers if o.kind == "offer"], ["item_fa", "item_fb", "item_fc"])
+        self.assertEqual([o.name for o in offers if o.kind == "limited"], ["item_lim"])
+
+    def test_multiple_limited_offers_use_small_icons(self):
+        c = Canvas()
+        cx0, pitch = 252, shopscan.COL_PITCH * S
+        fh = shopscan.FINAL_H * S
+        for i, final in enumerate(("item_fa", "item_fb", "item_fc")):
+            c.paste(final, cx0 + i * pitch - fh * 88 / 128, shopscan.FINAL_Y * S, fh)
+        left = cx0 + 2 * pitch + shopscan.LIM_DX * S - shopscan.ROW_W * S / 2  # 小图标和大图标左边对齐
+        small = shopscan.LIM_SMALL_H * S
+        a = c.paste("item_lim", left, 160, small)
+        b = c.paste("item_lim2", left, 160 + 30, small)
+        offers = self.scan(shopscan.Scanner(templates()), c, 0.0, limited=("item_lim", "item_lim2"))
+        lim = [o for o in offers if o.kind == "limited"]
+        self.assertEqual([o.name for o in lim], ["item_lim", "item_lim2"])
+        for o, want in zip(lim, (a, b)):
+            self.assertTrue(near(o.rect, want), (o.rect, want))  # 大小也是小的那档
+
+    @unittest.skipUnless(overlay.IS_WIN, "只在 Windows 上有")
+    def test_marks_are_excluded_from_capture_on_new_windows(self):
+        with mock.patch.object(overlay, "_user32") as u:
+            u.GetWindowLongPtrW.return_value = 0
+            with mock.patch.object(overlay, "windows_build", return_value=overlay.EXCLUDE_MIN_BUILD):
+                overlay.set_passthrough(123, (255, 0, 254))
+            u.SetWindowDisplayAffinity.assert_called_once_with(123, overlay.WDA_EXCLUDEFROMCAPTURE)
+            u.SetWindowDisplayAffinity.reset_mock()
+            # 旧系统上这个值等于 WDA_MONITOR（截屏里一块黑，会盖住图标），不设
+            with mock.patch.object(overlay, "windows_build", return_value=18363):
+                overlay.set_passthrough(123, (255, 0, 254))
+            u.SetWindowDisplayAffinity.assert_not_called()
+            u.SetWindowDisplayAffinity.side_effect = OSError("not supported")
+            with mock.patch.object(overlay, "windows_build", return_value=26100):
+                self.assertFalse(overlay.exclude_from_capture(123))  # 设不上也不报错
+        self.assertGreater(overlay.windows_build(), 0)
 
 
 class WatcherTest(unittest.TestCase):
