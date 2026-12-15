@@ -1070,9 +1070,9 @@ def _sv_group(hits: list[SouvenirHit], pitch: float, D: float) -> list[SouvenirH
 # 样式 top = 这一组最高（★），normal = 普通，zero = 低选 / 0% / 全英雄数据或样本少，none = 没有数据
 HINT_GUARD = "#05070a"  # 最外层护边
 HINT_RGB = {"top": (0xe7, 0xbd, 0x5f), "normal": (0x3d, 0x54, 0x70), "zero": (0x36, 0x3d, 0x4a),
-            "none": (0x36, 0x3d, 0x4a)}  # 内层色框（截屏自检比的就是它，见 hint_probe）
-HINT_FG = {"top": "#ffe394", "normal": "#dbe9f8", "zero": "#8e97a8", "none": "#8e97a8"}
-HINT_BG = {"top": "#241c0c", "normal": "#111722", "zero": "#13161d", "none": "#13161d"}
+            "none": (0x36, 0x3d, 0x4a), "new": (0xff, 0xd8, 0x4a)}  # 内层色框（截屏自检比的就是它，见 hint_probe）
+HINT_FG = {"top": "#ffe394", "normal": "#dbe9f8", "zero": "#8e97a8", "none": "#8e97a8", "new": "#fff3c4"}
+HINT_BG = {"top": "#241c0c", "normal": "#111722", "zero": "#13161d", "none": "#13161d", "new": "#3a2a06"}
 LOW_PCT = 1.0  # 选取率低于这个（显示成 0% 或 <1%）用低调的灰色铭牌
 SHOP_TOP_MIN = 10.0  # 商店装备：这一组里最高的选取率至少这么多才标 ★（都很低时标了也没意义）
 BASIS_LABEL = {"n5": "难5+", "win": "通关"}
@@ -1090,6 +1090,8 @@ class Hint:
     basis: str = "n5"  # n5：难度 5+ 胜利构筑（纪念品）；win：全服样本该英雄通关局（商店装备）
     frame: tuple | None = None  # 这件商品同时画了关注金框 / 配件青框时，框窗口的 (X, Y, 宽, 高)：角标摆在框外
     avoid: tuple = ()  # 角标不能压住的其他方框（别的商品图标和框），上方会压到时改放下方
+    is_new: bool | None = None  # 纪念品：图标右上角有「新」感叹号（之前没获得过）；None = 没看清 / 不是纪念品
+    ach: bool = False  # 纪念品：还没收集、选了能推进「收集所有纪念品」成就
 
 
 def pct_text(p: float | None) -> str:
@@ -1101,14 +1103,20 @@ def pct_text(p: float | None) -> str:
 
 
 def hint_text(h: Hint, star: bool = True) -> str:
-    """角标上的字：★ 难5+ 64% / 难5+ ~12%（全英雄数据或样本少）/ 难5+ 无数据；商店装备是 ★ 通关 41% / 通关 ~18%。"""
+    """角标上的字：★ 难5+ 64% / 难5+ ~12%（全英雄数据或样本少）/ 难5+ 无数据；商店装备是 ★ 通关 41% / 通关 ~18%。
+    纪念品图标上有「新」感叹号时前面加「新!」（还能推进「收集所有纪念品」成就时）或「未收集」（成就已完成）。"""
     num = pct_text(h.pct)
     if h.approx and h.pct is not None:
         num = "~" + num
-    return ("★ " if star and h.top else "") + BASIS_LABEL.get(h.basis, "难5+") + " " + num
+    head = ""
+    if h.is_new:
+        head = ("新! · " if h.ach else "未收集 · ")
+    return head + ("★ " if star and h.top else "") + BASIS_LABEL.get(h.basis, "难5+") + " " + num
 
 
 def hint_style(h: Hint) -> str:
+    if h.is_new:
+        return "new"
     if h.pct is None:
         return "none"
     if h.top:
@@ -1220,3 +1228,127 @@ def hint_geometry(box: tuple, bw: int, bh: int, clip: tuple | None = None, outer
 def hint_probe(X: int, Y: int, bw: int) -> tuple[int, int]:
     """角标内层色框上边正中间的一个点（屏幕坐标；最外 1 像素是深黑护边），用来截屏自检角标有没有显示出来。"""
     return X + bw // 2, Y + 1
+
+
+# ---------------------------------------------------------------- 纪念品「新」感叹号（.NewSouvenirBadge）
+# 游戏样式表（1080 高度下的像素）：
+#   dota_hud_dark_carnival_game_mode_event_npc_dialog.vcss_c（事件 NPC 选纪念品）：
+#     #EventOptionSouvenir .NewSouvenirBadge{horizontal-align: right; vertical-align: top; width: 24px; height: 24px;
+#       opacity-brush: gradient(linear, 0% 0%, 0% 90%, from(#f7dbb3), to(#ab9f80)); img-shadow: 0px 0px 4px 2 #000000;}
+#     .NewSouvenir #EventOptionSouvenir .NewSouvenirBadge{visibility: visible; animation-name: PulseNewSouvenirBadge;
+#       animation-duration: 0.6s; ...}，@keyframes PulseNewSouvenirBadge：brightness 1 → 2、translateY 1px → -1px。
+#     也就是 80×80 纪念品框（#EventOptionSouvenir）右上角一个 24×24、淡金到白之间闪动的徽标。
+#   dota_hud_dark_carnival_game_mode_shop.vcss_c（商店限时特惠里的纪念品，容器 56×56）：
+#     .NewSouvenirBadge{horizontal-align: right; vertical-align: top; margin: 2px; width: 20px; height: 20px;
+#       wash-color: #ffd84a; img-shadow: 0px 0px 3px 2 #000000;}，.NewSouvenir .NewSouvenirBadge{visibility: visible;}
+#   两处的图都是 panorama/images/control_icons/24px/alert_bubble.vsvg（两个布局文件都引用它）：
+#     24×24 的对话气泡（圆角矩形 1..23 × 2..19，左下角一个小尾巴到 (5, 24)），中间镂空一个「!」
+#     （竖条 10.47..13.53 × 4.125..11.17，圆点圆心 (12, 14.83) 半径约 1.9）。
+#   本地化 darkcarnival_tooltip_newsouvenir =「你之前尚未获得过此纪念品」。
+# 检测：只看气泡实心处、而且在纪念品圆形图案（含黑边）外面的取样点（图案本身可能也是金色），
+# 再看「!」镂空处是不是透出下面的暗色。实心处大部分是亮的淡金 / 白 / 黄，且「!」是暗的 → 有标记；
+# 实心处几乎没有亮点 → 确定没有；介于两者之间（被鼠标说明挡住、渐显动画中）→ 不确定（None）。
+NEW_BADGE = {"dialog": (80.0, 24.0, 0.0), "shop": (56.0, 20.0, 2.0)}  # (容器边长, 徽标边长, 外边距)，1080p 像素
+NEW_ART_R = {"dialog": 33.0, "shop": 22.0}  # 容器中心到圆形图案外缘（含黑边）的距离：30 + 3、20 + 2
+NEW_ON = 0.6  # 实心取样点里亮点占比至少这么多才算有标记
+NEW_OFF = 0.1  # 不超过这么多算确定没有标记
+NEW_HOLE = 0.5  # 有标记时「!」镂空处至少这么多是暗的（确认是感叹号，不是别的亮东西）
+
+
+def _alert_shape(u: float, v: float) -> bool | None:
+    """alert_bubble.svg（24×24 坐标）：True = 气泡实心，False = 「!」镂空，None = 气泡外面。"""
+    in_rect = 1 <= u <= 23 and 2 <= v <= 19
+    if in_rect:  # 四个圆角（半径 2）
+        cx = 3 if u < 3 else (21 if u > 21 else None)
+        cy = 4 if v < 4 else (17 if v > 17 else None)
+        if cx is not None and cy is not None and (u - cx) ** 2 + (v - cy) ** 2 > 4:
+            in_rect = False
+    in_tail = 19 <= v <= 24 and u >= 5 and (u - 5) <= (24 - v) / 5 * 6.667
+    if not (in_rect or in_tail):
+        return None
+    if 10.47 <= u <= 13.53 and 4.125 <= v <= 11.17:
+        return False
+    if (u - 12) ** 2 + (v - 14.83) ** 2 <= 1.9 ** 2:
+        return False
+    return True
+
+
+def _alert_points() -> tuple[list, list]:
+    """取样点（24×24 坐标，0.5 步长）：实心处往里收 1.3、镂空处往里收 0.5，脉冲动画上下抖 1 像素、边缘抗锯齿都不影响。"""
+    solid, hole = [], []
+    for i in range(48):
+        for j in range(48):
+            u, v = (i + 0.5) / 2, (j + 0.5) / 2
+            k = _alert_shape(u, v)
+            if k is None:
+                continue
+            e = 1.3 if k else 0.5
+            if all(_alert_shape(u + du, v + dv) is k for du, dv in ((e, 0), (-e, 0), (0, e), (0, -e))):
+                (solid if k else hole).append((u, v))
+    return solid, hole
+
+
+_ALERT_PTS = _alert_points()
+
+
+def new_badge_points(box: tuple, where: str = "dialog") -> tuple[list, list]:
+    """纪念品框 box（窗口坐标，含底板：对话框 80×80、商店 56×56 按实际大小）→
+    (气泡实心取样点, 「!」镂空取样点)，都是窗口坐标；圆形图案里面的点不要。"""
+    side, b, m = NEW_BADGE.get(where, NEW_BADGE["dialog"])
+    x, y, w, h = box
+    k = w / side
+    bx0, by0 = x + (side - m - b) * k, y + m * k
+    cx, cy = x + w / 2, y + h / 2
+    r2 = ((NEW_ART_R.get(where, 33.0) + 1.0) * k) ** 2
+    f = b / 24.0 * k
+
+    def pts(src):
+        out = []
+        for u, v in src:
+            px, py = bx0 + u * f, by0 + v * f
+            if (px - cx) ** 2 + (py - cy) ** 2 > r2:
+                out.append((px, py))
+        return out
+
+    return pts(_ALERT_PTS[0]), pts(_ALERT_PTS[1])
+
+
+def badge_pixel(rgb) -> bool:
+    """是不是「新」标记的颜色：淡金（#f7dbb3 ~ #ab9f80）、脉冲时接近白、商店里的亮黄 #ffd84a。底下的金属圆盘和按钮都很暗。"""
+    r, g, b = rgb
+    lum = (r + 2 * g + b) / 4
+    return lum >= 150 and (r - b >= 8 or (lum >= 200 and r >= b - 12))
+
+
+def new_badge(img, box: tuple, where: str = "dialog") -> bool | None:
+    """纪念品图标右上角有没有「新」感叹号：True 有、False 确定没有、None 看不清（取样点不在截图里也算）。"""
+    solid, hole = new_badge_points(box, where)
+    if len(solid) < 8:
+        return None
+    hits = 0
+    for x, y in solid:
+        px = img.pixel(x, y)
+        if px is None:
+            return None
+        hits += badge_pixel(px)
+    frac = hits / len(solid)
+    if frac <= NEW_OFF:
+        return False
+    if frac < NEW_ON:
+        return None
+    dark = [img.pixel(x, y) for x, y in hole]
+    if any(p is None for p in dark):
+        return None
+    if dark and sum(not badge_pixel(p) for p in dark) / len(dark) < NEW_HOLE:
+        return None  # 一整块都亮（比如亮色说明框挡住了）：不是感叹号
+    return True
+
+
+def new_badge_region(box: tuple, where: str = "dialog") -> tuple[int, int, int, int]:
+    """检测「新」标记要截的那一小块（窗口坐标 x, y, 宽, 高），比徽标四周多留 2 像素。"""
+    side, b, m = NEW_BADGE.get(where, NEW_BADGE["dialog"])
+    x, y, w, _ = box
+    k = w / side
+    x0, y0 = x + (side - m - b) * k - 2, y + m * k - 2
+    n = b * k + 4
+    return int(x0), int(y0), int(math.ceil(n)) + 1, int(math.ceil(n)) + 1

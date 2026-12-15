@@ -24,6 +24,8 @@ DISPLAY_INTERVAL = 10  # 每隔几秒重新看一次 Dota 2 的显示模式（�
 BAD_TOKEN_NOTE_SEC = 60
 MAX_GSI_BODY = 2 * 1024 * 1024
 MAX_API_BODY = 64 * 1024
+# 改成就记录的接口：/api/progress 的类型写在请求体 type 里；后面几个由路径决定类型
+PROGRESS_ROUTES = {"/api/progress": None, "/api/progress/souvenir": "souvenir"}
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
                  ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
@@ -301,6 +303,8 @@ class App:
         kind, key, value = data.get("type"), str(data.get("id") or ""), bool(data.get("value"))
         if kind == "antique":
             ok = self.progress.set_antique(key, value)
+        elif kind == "souvenir":
+            ok = self.progress.set_souvenir(key, value)
         elif kind == "achievement":
             ok = self.progress.set_done(key, value)
         else:
@@ -310,6 +314,17 @@ class App:
                 self.version += 1
             self.broadcast()
         return {"ok": ok}
+
+    def note_souvenirs(self, names) -> list[str]:
+        """商店读屏线程确认这些纪念品游戏里已经收集过（图标右上角没有「新」感叹号）：只增不减地记进成就记录。"""
+        if not self.progress:
+            return []
+        new = self.progress.note_souvenirs(list(names))
+        if new:
+            with self.lock:
+                self.version += 1
+            self.broadcast()
+        return new
 
     # ---- 诊断记录（logs/）----
     def _record(self, payload: dict, state: dict) -> None:
@@ -427,6 +442,14 @@ class App:
             out[key] = [dict(e, ach_new=e["name"] in pending and not e.get("owned")) for e in out.get(key, [])]
         out["shopping"] = [dict(s, completes=[dict(t, ach_new=t["name"] in pending) for t in s.get("completes", [])])
                            for s in out.get("shopping", [])]
+        # 本英雄纪念品池：还没收集、选了能推进「收集所有纪念品」的标 ach_new（读屏线程据此判断要不要盯「新」标记）
+        sv = summary.get("souvenirs") or {}
+        sv_pending = set() if sv.get("complete") else {it["name"] for it in sv.get("items") or []
+                                                       if not it["collected"]}
+        ps = out.get("pool_souvenirs")
+        if isinstance(ps, dict):
+            out["pool_souvenirs"] = {k: [dict(e, ach_new=e.get("name") in sv_pending) for e in v]
+                                     if isinstance(v, list) else v for k, v in ps.items()}
 
     # ---- 推送 ----
     def broadcast(self, force: bool = False) -> None:
@@ -573,10 +596,12 @@ def make_handler(app: App):
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
                 return self._json({"error": "需要 Content-Type: application/json"}, 415)
-            if path == "/api/progress":
+            if path in PROGRESS_ROUTES:
                 data = self._body(MAX_API_BODY)
                 if not isinstance(data, dict):
                     return self._json({"error": "bad request"}, 400)
+                if PROGRESS_ROUTES[path]:  # /api/progress/souvenir 等：类型由路径决定
+                    data = dict(data, type=PROGRESS_ROUTES[path])
                 return self._json(app.set_progress(data))
             if path in ("/api/manual", "/api/watch", "/api/settings"):
                 if path == "/api/settings" and not self._is_local():  # 悬浮窗设置只允许本机改

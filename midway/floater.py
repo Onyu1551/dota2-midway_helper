@@ -610,7 +610,7 @@ class SouvenirBadges:
         return f"角标窗口 {overlay.describe_window(hwnd)}，{where}"
 
     def show(self, hints, clip=None) -> None:
-        key = [(h.name, h.top, h.pct, h.approx, h.basis, h.frame, tuple(int(round(v)) for v in h.rect))
+        key = [(h.name, h.top, h.pct, h.approx, h.basis, h.frame, h.is_new, h.ach, tuple(int(round(v)) for v in h.rect))
                for h in hints] + [clip]
         if key == self._shown:
             return
@@ -637,7 +637,7 @@ class SouvenirBadges:
             top, cv = w["top"], w["cv"]
             # 双层描边铭牌：1 像素深黑护边 → 内层色框（最高的金色、粗一点）→ 底色 → 居中文字
             g = 1
-            t = max(1, round(px / 10)) + (1 if style == "top" else 0)
+            t = max(1, round(px / 10)) + (1 if style in ("top", "new") else 0)  # 最高的和「新!」框线粗一点
             cv.configure(width=bw, height=bh)
             cv.delete("all")
             cv.create_rectangle(0, 0, bw, bh, fill=shopscan.HINT_GUARD, outline="")

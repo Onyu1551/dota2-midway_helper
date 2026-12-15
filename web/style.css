@@ -191,6 +191,41 @@ label.ach input { margin: 0; }
 label.ach.done .name { color: var(--dim); }
 label.ach.secret .name { filter: blur(5px); transition: filter .15s; }
 label.ach.secret:hover .name { filter: none; }
+/* 成就区的收集面板（纪念品、英雄）：黑曜石底 + 鎏金黄铜细边，卡片网格点一下切换 */
+.coll-panel { margin: 10px 0 4px; padding: 9px 10px 10px; border: 1px solid rgba(231, 189, 95, .22); border-radius: 8px;
+  background: linear-gradient(180deg, rgba(231, 189, 95, .05), rgba(15, 19, 27, .0) 60%), rgba(8, 10, 15, .55); }
+.coll-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.coll-title { font-weight: 700; color: var(--gold); letter-spacing: .5px; }
+.coll-head .dim { color: var(--dim); font-size: 12px; }
+.coll-count { margin-left: auto; color: var(--dim); font-size: 12px; }
+.coll-count b { color: #f4d586; font-size: 14px; }
+.coll-count.yes b { color: #9be2bf; }
+.coll-fold { background: none; border: 1px solid rgba(231, 189, 95, .3); color: var(--gold); border-radius: 4px;
+  width: 20px; height: 20px; line-height: 16px; padding: 0; cursor: pointer; }
+.coll-fold:hover { border-color: var(--gold); }
+.coll-bar { position: relative; height: 6px; margin: 7px 0 5px; border-radius: 999px; background: #1a1610;
+  border: 1px solid rgba(231, 189, 95, .25); overflow: hidden; }
+.coll-bar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px;
+  background: linear-gradient(90deg, #7a5a22, #e7bd5f 70%, #f4d586); box-shadow: 0 0 6px rgba(231, 189, 95, .5); }
+.coll-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 7px 0 6px; }
+.coll-tools .dim { color: var(--dim); font-size: 12px; }
+.coll-q { flex: 1 1 160px; min-width: 120px; background: #0a0d14; color: var(--text); border: 1px solid #343c4e;
+  border-radius: 5px; padding: 4px 8px; font: inherit; font-size: 13px; }
+.coll-q:focus { outline: none; border-color: #8a6d32; box-shadow: 0 0 0 1px rgba(231, 189, 95, .25); }
+.coll-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(86px, 1fr)); gap: 6px; }
+.coll-card { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 4px 5px; cursor: pointer;
+  background: #0f131b; border: 1px solid #2a3142; border-radius: 6px; color: var(--dim); font: inherit; font-size: 12px;
+  text-align: center; transition: border-color .12s, background .12s; position: relative; }
+.coll-card:hover { border-color: #8a6d32; color: var(--text); }
+.coll-card.have { border-color: rgba(79, 209, 152, .45); background: linear-gradient(180deg, rgba(79, 209, 152, .10), #0f131b 70%); color: #cfeee0; }
+.coll-card.cur { border-color: var(--gold); box-shadow: 0 0 0 1px rgba(231, 189, 95, .45), 0 0 10px rgba(231, 189, 95, .25); }
+.coll-ico { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; }
+.coll-ico img { max-width: 40px; max-height: 40px; }
+.ico-sv { width: 40px; height: 40px; border-radius: 50%; border: 2px solid #05070a; box-shadow: 0 0 0 1px rgba(231, 189, 95, .35); }
+.coll-card:not(.have) .ico-sv, .coll-card:not(.have) .ico-hero { filter: saturate(.35) brightness(.75); }
+.coll-name { line-height: 1.25; word-break: break-all; }
+.coll-tag { font-size: 11px; color: #6b7385; }
+.coll-card.have .coll-tag { color: #4fd198; }
 .warn-text { color: #f4d586; font-size: 12px; margin: 3px 0; }
 
 /* ---------- 关注、小技巧、设置 ---------- */

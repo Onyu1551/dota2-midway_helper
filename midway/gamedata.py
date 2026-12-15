@@ -17,7 +17,8 @@ import time
 from . import achievements, itemstats, kv, kv3, paths
 from .vpk import VPK
 
-SCHEMA = 5  # 3：成就定义；4：物品图标位置和实际数值；5：英雄商店池、商店规则、纪念品说明、物品栏合成标记
+SCHEMA = 6  # 3：成就定义；4：物品图标位置和实际数值；5：英雄商店池、商店规则、纪念品说明、物品栏合成标记；
+# 6：「收集所有纪念品」计入清单（achievements.souvenirs）、纪念品禁用标记
 
 ADDON_ITEM_FILES = [
     "npc_items_custom.txt",
@@ -311,6 +312,8 @@ def build(dota_dir: str | None = None, log=print) -> dict:
             if body:
                 entry["icon"] = _icon_source(name, body, vpk, addon_images)
                 entry["stats"] = itemstats.build(name, body, loc["schinese"], variables)
+                if str(body.get("RelicDisabled", "0")).strip() == "1":
+                    entry["disabled"] = True  # 游戏里停用的纪念品（不进商店池，不计入「收集所有纪念品」）
             out_items[name] = entry
     for result, rs in recipes.items():
         for r in rs:
@@ -330,6 +333,7 @@ def build(dota_dir: str | None = None, log=print) -> dict:
         m = re.search(r"ClientVersion=(\S+)", open(steam_inf, encoding="utf-8", errors="replace").read())
         version = m.group(1) if m else ""
 
+    pools = _read_pools(vpk, log)
     return {
         "schema": SCHEMA,
         "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -340,9 +344,9 @@ def build(dota_dir: str | None = None, log=print) -> dict:
         },
         "items": out_items,
         "heroes": heroes,
-        "pools": _read_pools(vpk, log),
+        "pools": pools,
         "shop": _read_shop(vpk, log),
-        "achievements": achievements.build(vpk, loc["schinese"], loc["english"], out_items, log=log),
+        "achievements": achievements.build(vpk, loc["schinese"], loc["english"], out_items, log=log, pools=pools),
     }
 
 

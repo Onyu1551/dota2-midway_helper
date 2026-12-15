@@ -2,7 +2,9 @@
 
   - 自动：开着助手玩迷乱奇境时，身上出现「打造古董」成就计入的古董，就记为已打造。
   - 手动：在详情页勾选已完成的成就，或补记以前打造过的古董。
-  - 推导：「打造一件古董」「打造22件不同的古董」「完成所有成就」按上面两类记录自动判定。
+  - 纪念品：「收集所有纪念品」计入的纪念品。选纪念品时读屏确认图标右上角没有「新」感叹号（游戏服务器已经记过）
+    就自动记为已收集（how = auto_badge）；也可以在详情页手动勾选 / 取消（how = manual）。
+  - 推导：「打造一件古董」「打造22件不同的古董」「收集所有纪念品」「完成所有成就」按上面的记录自动判定。
 
 游戏服务器上的真实进度读不到，所以这里只是助手自己的记录。按 Steam 账号分开保存
 （GSI 数据里带账号 ID）；还没收到过账号 ID 时记在 default 下。
@@ -16,12 +18,17 @@ import time
 
 from . import achievements as ach
 
-FILE_VERSION = 1
+FILE_VERSION = 1  # 新增的字段都是可选的，旧文件照常读（缺的按空记录补上）
 DEFAULT_PROFILE = "default"
+PROFILE_KEYS = ("antiques", "done", "souvenirs")
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
 class Progress:
-    def __init__(self, path: str, defs: dict | None, items: dict, name_of=None, log=print):
+    def __init__(self, path: str, defs: dict | None, items: dict, name_of=None, log=print, pools: dict | None = None):
         self.path = path
         self.defs = (defs or {}).get("list") or []
         self.ids = [a["id"] for a in self.defs]
@@ -35,6 +42,13 @@ class Progress:
             self.antiques = sorted(n for n, it in items.items() if it.get("kind") == "antique" and it.get("custom"))
         all_def = next((a for a in self.defs if a["id"] == ach.ANTIQUE_ALL), None)
         self.target = (all_def or {}).get("target") or min(22, len(self.antiques))
+        # 「收集所有纪念品」计入的纪念品；旧版 gamedata.json 没有这份清单时按商店池 / 全部纪念品现推
+        self.souvenirs: list[str] = list((defs or {}).get("souvenirs") or [])
+        self.souvenir_source = (defs or {}).get("souvenir_source") or ("vdata" if self.souvenirs else None)
+        if not self.souvenirs:
+            self.souvenirs, self.souvenir_source = ach.souvenir_list(items, pools)
+        self.souvenir_list_known = self.souvenir_source in ("vdata", "pools") and bool(self.souvenirs)
+        self._souvenir_set = set(self.souvenirs)
         self.lock = threading.Lock()
         self.data = self._load()
 
@@ -48,8 +62,9 @@ class Progress:
         if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
             data = {"version": FILE_VERSION, "current": None, "profiles": {}}
         for prof in data["profiles"].values():
-            prof.setdefault("antiques", {})
-            prof.setdefault("done", {})
+            for key in PROFILE_KEYS:
+                if not isinstance(prof.get(key), dict):
+                    prof[key] = {}
         return data
 
     def _save(self) -> None:
@@ -61,7 +76,10 @@ class Progress:
 
     def _profile(self) -> dict:
         key = self.data.get("current") or DEFAULT_PROFILE
-        return self.data["profiles"].setdefault(key, {"antiques": {}, "done": {}})
+        prof = self.data["profiles"].setdefault(key, {})
+        for k in PROFILE_KEYS:
+            prof.setdefault(k, {})
+        return prof
 
     # ---------------------------------------------------------------- 更新
     def observe(self, payload: dict, bag: list[str]) -> list[str]:
@@ -82,7 +100,7 @@ class Progress:
             prof = self._profile()
             for name in bag:
                 if name in self.antiques and name not in prof["antiques"]:
-                    prof["antiques"][name] = {"how": "auto", "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+                    prof["antiques"][name] = {"how": "auto", "at": _now()}
                     new.append(name)
             if new or changed:
                 self._save_quietly()
@@ -96,9 +114,38 @@ class Progress:
         with self.lock:
             prof = self._profile()
             if crafted:
-                prof["antiques"].setdefault(name, {"how": "manual", "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                prof["antiques"].setdefault(name, {"how": "manual", "at": _now()})
             else:
                 prof["antiques"].pop(name, None)
+            self._save_quietly()
+        return True
+
+    def note_souvenirs(self, names, how: str = "auto_badge") -> list[str]:
+        """读屏确认这些纪念品游戏里已经收集过（没有「新」感叹号）：还没记的记下来，返回新记下的。
+        只增不减：手动勾过的不改来源，读屏误差也绝不会取消已有的勾选。"""
+        new: list[str] = []
+        with self.lock:
+            prof = self._profile()
+            for n in names:
+                if n in self._souvenir_set and n not in prof["souvenirs"]:
+                    prof["souvenirs"][n] = {"how": how, "at": _now()}
+                    new.append(n)
+            if new:
+                self._save_quietly()
+        for n in new:
+            self.log(f"成就记录：已收集纪念品 {self.name_of(n)}（读屏确认没有「新」标记）")
+        return new
+
+    def set_souvenir(self, name: str, collected: bool) -> bool:
+        """详情页手动勾选 / 取消一件纪念品。"""
+        if name not in self._souvenir_set:
+            return False
+        with self.lock:
+            prof = self._profile()
+            if collected:
+                prof["souvenirs"].setdefault(name, {"how": "manual", "at": _now()})
+            else:
+                prof["souvenirs"].pop(name, None)
             self._save_quietly()
         return True
 
@@ -125,10 +172,14 @@ class Progress:
         with self.lock:
             prof = self._profile()
             crafted = {n: v for n, v in prof["antiques"].items() if n in self.antiques}
+            collected = {n: dict(v) for n, v in prof["souvenirs"].items() if n in self._souvenir_set}
             manual = dict(prof["done"])
             account = self.data.get("current")
         count = len(crafted)
         auto = {ach.ANTIQUE_ONE: count >= 1, ach.ANTIQUE_ALL: count >= self.target}
+        sv_count = len(collected)
+        if self.souvenirs:
+            auto[ach.SOUVENIR_ALL] = sv_count >= len(self.souvenirs)
         done = {}
         for a in self.defs:
             if a["id"] != ach.ALL:
@@ -155,8 +206,25 @@ class Progress:
                 "items": [{"name": n, "cn": self.name_of(n), "crafted": n in crafted,
                            "how": (crafted.get(n) or {}).get("how")} for n in self.antiques],
             },
+            "souvenirs": {
+                "count": sv_count,
+                "total": len(self.souvenirs),
+                "list_known": self.souvenir_list_known,
+                "source": self.souvenir_source,
+                "complete": done.get(ach.SOUVENIR_ALL, bool(self.souvenirs) and sv_count >= len(self.souvenirs)),
+                "items": [{"name": n, "cn": self.name_of(n), "collected": n in collected,
+                           "how": (collected.get(n) or {}).get("how"), "at": (collected.get(n) or {}).get("at")}
+                          for n in self.souvenirs],
+            },
             "achievements": rows,
         }
+
+    def pending_souvenirs(self) -> set[str]:
+        """还没收集、选了能推进「收集所有纪念品」的纪念品；成就已完成时为空。"""
+        s = self.summary()["souvenirs"]
+        if s["complete"]:
+            return set()
+        return {it["name"] for it in s["items"] if not it["collected"]}
 
     def pending_antiques(self) -> set[str]:
         """还没打造过、做出来能让「打造古董」成就 +1 的古董；成就已完成时为空。"""

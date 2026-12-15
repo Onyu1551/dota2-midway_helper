@@ -19,6 +19,8 @@ from . import overlay, screencap, shopscan
 INTERVAL_OPEN = 0.5  # 认出商店或纪念品选项以后的截屏间隔（秒）
 INTERVAL_IDLE = 1.0  # 什么都没认出时（全宽搜索另有 shopscan.FULL_EVERY 限制）
 HOLD = 1.2  # 短暂认不出（比如鼠标悬停弹出的说明挡住了图标）时，框和角标保留这么久
+BADGE_CONFIRM = 3  # 同一次选纪念品里，连续这么多次确定没有「新」标记（而且一次都没看到过）才记为已收集
+BADGE_CONFIRM_SEC = 1.0  # 并且第一次到最后一次至少隔这么久（避开对话框渐显的那一下）
 FOCUS_GRACE = 1.5  # 前台短暂不是 Dota（空 / 助手自己的窗口）时，这么久以内仍按刚才的游戏窗口读屏
 
 
@@ -55,6 +57,10 @@ class ShopWatcher:
         self._last_offers: tuple | None = None
         self._last_sv_key: tuple | None = None
         self._last_pick_key: tuple | None = None
+        # 「新」感叹号：读屏确认没有标记的纪念品交给 souvenir_sink（run.py 设成 App.note_souvenirs）记进成就记录
+        self.souvenir_sink = None
+        self._badge_obs: dict[str, list] = {}  # 这次选纪念品里每件的 [没标记次数, 有标记次数, 第一次没标记的时间]
+        self._badge_sent: set[str] = set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._err_logged = False
@@ -65,7 +71,10 @@ class ShopWatcher:
         hero = (adv.get("hero") or {}).get("id") or (adv.get("hero") or {}).get("npc")
         watch = tuple(e["name"] for e in adv.get("watch") or [])
         needs = shopscan.needs_from_advice(adv, expand=self.parts_of)
-        key = (hero, watch, tuple(sorted(needs["watch"])), tuple(sorted((k, tuple(v)) for k, v in needs["part"].items())))
+        ps = adv.get("pool_souvenirs") or {}
+        pending = tuple(sorted({e["name"] for k in ("main", "flex") for e in ps.get(k) or [] if e.get("ach_new")}))
+        key = (hero, watch, tuple(sorted(needs["watch"])), tuple(sorted((k, tuple(v)) for k, v in needs["part"].items())),
+               pending)
         if key == self._want_key:
             return
         names = shopscan.candidate_names(self.cat, adv) if hero else []
@@ -90,7 +99,9 @@ class ShopWatcher:
         fallback = not names
         if fallback:
             names = sorted(n for n, it in items.items() if it.get("kind") == "souvenir" and it.get("icon"))
-        return {"npc": npc, "names": names, "picks": picks, "fallback": fallback}
+        # 还没收集、选了能推进「收集所有纪念品」的（服务器端 _mark_achievement 标的 ach_new）
+        pending = {e["name"] for e in entries if e.get("ach_new")}
+        return {"npc": npc, "names": names, "picks": picks, "fallback": fallback, "pending": pending}
 
     def snapshot(self) -> tuple[int, list]:
         with self._lock:
@@ -225,6 +236,7 @@ class ShopWatcher:
         if found:
             self._last_sv_seen = now
             hints = shopscan.plan_hints(found, lambda n: self._pick(sv, n), self.cat.cn, (x0, y0))
+            self._new_badges(found, hints, grab, sv, now)
             self._note_sv(hints, sv, rect, cost)
         else:
             hints = [h for h in self.hints if h.basis != "win"] if sv_on and now - self._last_sv_seen <= HOLD else []
@@ -265,7 +277,39 @@ class ShopWatcher:
         self.log(f"商店选取率：{main}" + (f"；限时特惠 {lim}" if lim else "") +
                  (f"（没有选取率记录、不贴：{skip}）" if skip else ""))
 
+    def _new_badges(self, found: list, hints: list, grab, sv: dict, now: float) -> None:
+        """认出纪念品以后，逐个看图标右上角的「新」感叹号（shopscan.new_badge），结果写进角标（is_new、ach），
+        并把多次确认没有标记的交给 souvenir_sink。只在认出了纪念品选项（对话框 / 商店限时特惠）时才看，
+        不在选纪念品界面时不会误判。"""
+        pending = sv.get("pending") or set()
+        for hit, h in zip(found, hints):
+            x, y, w, hh = shopscan.new_badge_region(hit.box, hit.where)
+            img = grab(x, y, w, hh)
+            st = shopscan.new_badge(img, hit.box, hit.where) if img is not None else None
+            h.is_new = st
+            h.ach = hit.name in pending
+            self._observe_badge(hit.name, st, now)
+
+    def _observe_badge(self, name: str, st: bool | None, now: float) -> None:
+        if st is None:
+            return
+        o = self._badge_obs.setdefault(name, [0, 0, now])
+        if st:
+            o[1] += 1
+            return
+        if o[0] == 0:
+            o[2] = now
+        o[0] += 1
+        if (o[0] >= BADGE_CONFIRM and o[1] == 0 and now - o[2] >= BADGE_CONFIRM_SEC
+                and name not in self._badge_sent and self.souvenir_sink):
+            self._badge_sent.add(name)
+            try:
+                self.souvenir_sink([name])
+            except Exception as e:  # noqa: BLE001 - 记录失败不能影响读屏
+                self.log(f"记录纪念品收集失败：{e!r}")
+
     def _sv_closed(self) -> None:
+        self._badge_obs.clear()  # 下一次选纪念品重新数
         if self._last_sv_key is not None:
             self._last_sv_key = None
             self.log("纪念品选择：界面关了，角标撤下")
@@ -284,6 +328,13 @@ class ShopWatcher:
         self.log(f"{where}：认出 {len(hints)} 个（{detail}）")
         self.log(f"  候选 {pool}；画面 {rect[2]}×{rect[3]}，图标 {round(hints[0].rect[2])} 像素，"
                  f"用时 {cost * 1000:.0f} 毫秒")
+        badge = {True: [], False: [], None: []}
+        for h in hints:
+            badge[h.is_new].append(h.cn)
+        if badge[True] or badge[False]:
+            self.log("  「新」标记：" + "；".join(f"{k} {'、'.join(v)}" for k, v in
+                                               (("有（之前没获得过）", badge[True]), ("没有（已收集过）", badge[False]),
+                                                ("看不清", badge[None])) if v))
 
     def _note(self, offers: list, marks: list, skipped: list, needs: dict, rect: tuple, cost: float) -> None:
         """认出的商品、配件行、要画的框或者因为变暗没画的框变了时记日志，方便排查。"""

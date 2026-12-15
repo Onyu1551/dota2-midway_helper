@@ -698,6 +698,7 @@ function renderAch(adv) {
     const tip = it.crafted ? `${it.how === 'auto' ? '助手自动记录' : '手动标记'}，点击取消` : '点击标记为已打造';
     return `<span class="chip toggle ${it.crafted ? 'have' : ''}" data-antique="${esc(it.name)}" title="${esc(tip)}">${ICO(it.name, 'ico-s')}${esc(it.cn)}</span>`;
   }).join('') + '</div>';
+  html += renderSouvenirPanel(p.souvenirs);
   const rows = p.achievements.filter(r => !(hideDone && r.done));
   html += '<div class="ach-list">' + rows.map(r => {
     const tag = r.auto ? '<span class="badge pool">自动完成</span>' : (r.auto_kind ? '<span class="badge" title="条件达成后自动勾选">自动</span>' : '');
@@ -711,9 +712,61 @@ function renderAch(adv) {
   return html;
 }
 
-async function postProgress(body) {
+// 「收集所有纪念品」面板：进度条 + 纪念品卡片网格（只看未收集、搜索、点一下切换）。状态记在本页，推送刷新时不丢
+const svState = { open: localStorage.getItem('ach:svOpen') === '1', missing: localStorage.getItem('ach:svMissing') === '1', q: '' };
+const HOW_TEXT = { auto_badge: '读屏自动', manual: '手动' };
+let achComposing = false;  // 成就区的搜索框正在用输入法选词
+function collMatch(q, name, cn) {
+  if (!q) return true;
+  const en = (itemInfo.get(name) || {}).en || '';
+  return [cn, en].some(t => String(t || '').toLowerCase().includes(q));
+}
+function renderSouvenirPanel(sv) {
+  if (!sv || !sv.total) return '';
+  const q = svState.q.trim().toLowerCase();
+  const pct = sv.count / sv.total;
+  let html = `<div class="coll-panel" id="sv-panel"><div class="coll-head">`
+    + `<button type="button" class="coll-fold" data-fold="sv" aria-expanded="${svState.open}">${svState.open ? '▾' : '▸'}</button>`
+    + `<span class="coll-title">收集所有纪念品</span><span class="dim">（需击败第一个首领才会计入）</span>`
+    + `<span class="coll-count${sv.complete ? ' yes' : ''}">已收集 <b>${sv.count}</b> / ${sv.total}</span></div>`
+    + `<div class="coll-bar"><i style="width:${Math.round(pct * 1000) / 10}%"></i></div>`
+    + `<div class="sub dim">选纪念品时助手会看图标右上角的「新」感叹号：没有感叹号说明游戏里已经收集过，自动记上；`
+    + `有感叹号的会在游戏里的角标上标「新!」。也可以点卡片手动补记 / 取消。</div>`;
+  if (!sv.list_known) html += '<div class="warn-text">没读到英雄商店池，下面列的是活动里的全部纪念品，清单不一定准。</div>';
+  if (svState.open) {
+    const list = sv.items.filter(it => !(svState.missing && it.collected) && collMatch(q, it.name, it.cn));
+    html += `<div class="coll-tools"><input type="search" id="sv-q" class="coll-q" placeholder="搜索纪念品（中文 / 英文）" value="${esc(svState.q)}">`
+      + `<label class="hide-done"><input type="checkbox" id="sv-missing"${svState.missing ? ' checked' : ''}> 只看未收集</label>`
+      + `<span class="dim">${list.length} 件</span></div>`;
+    html += '<div class="coll-grid">' + list.map(it => {
+      const how = HOW_TEXT[it.how] || (it.how ? '已记录' : '');
+      const tip = it.collected ? `已收集（${how}${it.at ? ' · ' + it.at : ''}），点击取消` : '未收集，点击标记为已收集';
+      return `<button type="button" class="coll-card${it.collected ? ' have' : ''}" data-souvenir="${esc(it.name)}" title="${esc(tip)}">`
+        + `<span class="coll-ico">${ICO(it.name, 'ico-sv')}</span><span class="coll-name">${esc(it.cn)}</span>`
+        + `<span class="coll-tag">${it.collected ? '✓ ' + esc(how) : '未收集'}</span></button>`;
+    }).join('') + '</div>';
+    if (!list.length) html += `<div class="empty">${svState.missing && !q ? '全部收集齐了。' : '没有匹配的纪念品。'}</div>`;
+  }
+  return html + '</div>';
+}
+
+// 整个成就区每次推送都重画：正在搜索框里打字时，重画后把焦点和光标放回去
+function renderAchKeepFocus(adv) {
+  const body = $('#sec-ach .body');
+  if (achComposing) return;  // 正在用输入法打字：这次推送先不重画成就区
+  const act = document.activeElement;
+  const id = act && body.contains(act) && act.id ? act.id : null;
+  const pos = id && typeof act.selectionStart === 'number' ? [act.selectionStart, act.selectionEnd] : null;
+  body.innerHTML = renderAch(adv);
+  if (id) {
+    const el = document.getElementById(id);
+    if (el) { el.focus(); if (pos && el.setSelectionRange) el.setSelectionRange(pos[0], pos[1]); }
+  }
+}
+
+async function postProgress(body, url = '/api/progress') {
   try {
-    const r = await fetch('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json();
     if (!j.ok) toast('保存失败');
   } catch (e) { toast('保存失败：' + e); }
@@ -722,13 +775,42 @@ async function postProgress(body) {
 $('#sec-ach .body').addEventListener('click', ev => {
   const chipEl = ev.target.closest('[data-antique]');
   if (chipEl) postProgress({ type: 'antique', id: chipEl.dataset.antique, value: !chipEl.classList.contains('have') });
+  const sv = ev.target.closest('[data-souvenir]');
+  if (sv) {
+    sv.classList.toggle('have');  // 先在页面上切换，推送回来再按服务器的结果画
+    postProgress({ id: sv.dataset.souvenir, value: sv.classList.contains('have') }, '/api/progress/souvenir');
+  }
+  const fold = ev.target.closest('[data-fold="sv"]');
+  if (fold) {
+    svState.open = !svState.open;
+    localStorage.setItem('ach:svOpen', svState.open ? '1' : '0');
+    if (last) renderAchKeepFocus(last);
+  }
 });
+// 输入法选词时（composition）不重画，免得打断中文输入；选完再按新词过滤
+$('#sec-ach .body').addEventListener('compositionstart', () => { achComposing = true; });
+$('#sec-ach .body').addEventListener('compositionend', ev => {
+  achComposing = false;
+  if (ev.target.id === 'sv-q' || ev.target.id === 'hero-q') { onCollSearch(ev.target); }
+});
+$('#sec-ach .body').addEventListener('input', ev => {
+  if (!ev.isComposing && !achComposing) onCollSearch(ev.target);
+});
+function onCollSearch(el) {
+  if (el.id === 'sv-q') svState.q = el.value;
+  else return;
+  if (last) renderAchKeepFocus(last);
+}
 $('#sec-ach .body').addEventListener('change', ev => {
   const t = ev.target;
   if (t.id === 'ach-hide') {
     hideDone = t.checked;
     localStorage.setItem('ach:hideDone', hideDone ? '1' : '0');
-    if (last) $('#sec-ach .body').innerHTML = renderAch(last);
+    if (last) renderAchKeepFocus(last);
+  } else if (t.id === 'sv-missing') {
+    svState.missing = t.checked;
+    localStorage.setItem('ach:svMissing', svState.missing ? '1' : '0');
+    if (last) renderAchKeepFocus(last);
   } else if (t.dataset && t.dataset.ach) {
     postProgress({ type: 'achievement', id: t.dataset.ach, value: t.checked });
   }
@@ -761,7 +843,7 @@ function render(adv) {
   renderPoolSection(adv);
   $('#sec-limited .body').innerHTML = renderLimited(adv);
   $('#sec-souv .body').innerHTML = renderSouv(adv);
-  $('#sec-ach .body').innerHTML = renderAch(adv);
+  renderAchKeepFocus(adv);
   $('#settings-opts').innerHTML = renderSettings(adv);
   renderFloatScale(adv.settings || {});
   renderFloatOpacity(adv.settings || {});

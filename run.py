@@ -50,6 +50,8 @@ def run_floater(app: server.App, url: str, cfg: dict) -> bool:
     if overlay.IS_WIN and app.icons is not None:
         # 商店读屏：在游戏商店里给关注的物品和缺的配件画框（只截屏认图标，不读游戏内存）
         app.shop_watch = shopwatch.ShopWatcher(app.cat, app.icons, log=print)
+        # 选纪念品时读屏确认没有「新」感叹号的纪念品，记进「收集所有纪念品」的成就记录
+        app.shop_watch.souvenir_sink = app.note_souvenirs
     try:
         fl = floater.Floater(app, open_details=lambda: overlay.open_window(url), cfg=cfg, save_cfg=config.save)
     except tkinter.TclError as e:
@@ -177,9 +179,11 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
             console.message_box(f"自检完成，结果写在运行日志里：\n{log_path or paths.LOG_DIR}", error=False)
         return 0
 
-    prog = Progress(paths.PROGRESS_JSON, data.get("achievements"), data["items"], name_of=cat.cn)
+    prog = Progress(paths.PROGRESS_JSON, data.get("achievements"), data["items"], name_of=cat.cn,
+                    pools=data.get("pools"))
     s = prog.summary()
-    print(f"成就记录：已完成 {s['done_count']}/{s['total']}，古董已打造 {s['antiques']['count']}/{s['antiques']['target']}")
+    print(f"成就记录：已完成 {s['done_count']}/{s['total']}，古董已打造 {s['antiques']['count']}/{s['antiques']['target']}，"
+          f"纪念品已收集 {s['souvenirs']['count']}/{s['souvenirs']['total']}")
     app = server.App(cat, cfg["token"], meta={
         "app_version": __version__,
         "client_version": data.get("game", {}).get("client_version"),
