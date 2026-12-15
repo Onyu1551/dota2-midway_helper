@@ -17,8 +17,8 @@ import time
 from . import achievements, itemstats, kv, kv3, paths
 from .vpk import VPK
 
-SCHEMA = 6  # 3：成就定义；4：物品图标位置和实际数值；5：英雄商店池、商店规则、纪念品说明、物品栏合成标记；
-# 6：「收集所有纪念品」计入清单（achievements.souvenirs）、纪念品禁用标记
+SCHEMA = 7  # 3：成就定义；4：物品图标位置和实际数值；5：英雄商店池、商店规则、纪念品说明、物品栏合成标记；
+# 6：「收集所有纪念品」计入清单（achievements.souvenirs）、纪念品禁用标记；7：活动英雄中文名和头像
 
 ADDON_ITEM_FILES = [
     "npc_items_custom.txt",
@@ -322,10 +322,21 @@ def build(dota_dir: str | None = None, log=print) -> dict:
                 if part in out_items and result not in out_items[part]["into"]:
                     out_items[part]["into"].append(result)
 
+    pools = _read_pools(vpk, log)
     heroes = {}
     for k in set(hero_loc["english"]) | set(hero_loc["schinese"]):
         en = hero_loc["english"].get(k, "")
         heroes[k] = {"cn": hero_loc["schinese"].get(k, "") or en, "en": en}
+    # 活动的可用英雄（商店池里的 31 位）：abilities_*.txt 里有「npc_dota_hero_xxx:n」形式的英雄名，
+    # 头像用游戏自带的小图标 panorama/images/heroes/icons/<npc>_png.vtex_c（「全英雄木偶王+」面板用）
+    for npc in achievements.hero_list(pools):
+        h = heroes.setdefault(npc, {"cn": "", "en": ""})
+        en = loc["english"].get(npc + ":n") or loc["english"].get(npc) or h["en"]
+        h["en"] = en
+        h["cn"] = loc["schinese"].get(npc + ":n") or loc["schinese"].get(npc) or h["cn"] or en
+        icon = f"panorama/images/heroes/icons/{npc}_png.vtex_c"
+        if icon in vpk:
+            h["icon"] = "vpk:" + icon
 
     steam_inf = os.path.join(dota_dir, "game", "dota", "steam.inf")
     version = ""
@@ -333,7 +344,6 @@ def build(dota_dir: str | None = None, log=print) -> dict:
         m = re.search(r"ClientVersion=(\S+)", open(steam_inf, encoding="utf-8", errors="replace").read())
         version = m.group(1) if m else ""
 
-    pools = _read_pools(vpk, log)
     return {
         "schema": SCHEMA,
         "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),

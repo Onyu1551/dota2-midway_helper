@@ -226,6 +226,24 @@ label.ach.secret:hover .name { filter: none; }
 .coll-name { line-height: 1.25; word-break: break-all; }
 .coll-tag { font-size: 11px; color: #6b7385; }
 .coll-card.have .coll-tag { color: #4fd198; }
+.ico-hero { width: 36px; height: 36px; border-radius: 6px; border: 1px solid #05070a; box-shadow: 0 0 0 1px rgba(231, 189, 95, .3); }
+.coll-card.cur .coll-tag { color: var(--gold); }
+.pk-cur { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 6px; padding: 5px 8px; border-radius: 6px;
+  border: 1px solid rgba(231, 189, 95, .35); background: rgba(231, 189, 95, .06); font-size: 13px; }
+.pk-cur b { color: #f4d586; }
+.pk-cur span { color: var(--warn, #e8a952); }
+.pk-cur.ok { border-color: rgba(79, 209, 152, .35); background: rgba(79, 209, 152, .06); }
+.pk-cur.ok span { color: #4fd198; }
+/* 英雄栏的木偶王+ 小提示和一键按钮：克制的细边小胶囊，对局结束时按钮变亮金 */
+.hero-puppet { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; white-space: nowrap; }
+.pk-tag { font-size: 11px; color: #e8a952; border: 1px solid rgba(232, 169, 82, .4); border-radius: 999px; padding: 0 7px; }
+.pk-tag.ok { color: #4fd198; border-color: rgba(79, 209, 152, .4); }
+button.pk-btn { font: inherit; font-size: 11px; cursor: pointer; color: var(--dim); background: #1a2030; border: 1px solid #2a3142;
+  border-radius: 999px; padding: 1px 8px; }
+button.pk-btn:hover { color: var(--text); border-color: var(--gold); }
+button.pk-btn.hot { color: #1b1408; background: linear-gradient(180deg, #f4d586, #c99a3e); border-color: #f4d586;
+  box-shadow: 0 0 8px rgba(231, 189, 95, .45); font-weight: 700; }
+button.pk-btn:disabled { opacity: .5; cursor: default; }
 .warn-text { color: #f4d586; font-size: 12px; margin: 3px 0; }
 
 /* ---------- 关注、小技巧、设置 ---------- */

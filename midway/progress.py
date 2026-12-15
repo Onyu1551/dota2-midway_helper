@@ -4,7 +4,9 @@
   - 手动：在详情页勾选已完成的成就，或补记以前打造过的古董。
   - 纪念品：「收集所有纪念品」计入的纪念品。选纪念品时读屏确认图标右上角没有「新」感叹号（游戏服务器已经记过）
     就自动记为已收集（how = auto_badge）；也可以在详情页手动勾选 / 取消（how = manual）。
-  - 推导：「打造一件古董」「打造22件不同的古董」「收集所有纪念品」「完成所有成就」按上面的记录自动判定。
+  - 英雄：「使用所有英雄在木偶王或更高难度下击败科里奥克奇」计入的 31 位英雄。GSI 不给当前难度，所以只能手动记
+    （详情页点英雄卡片，或者一局打完后点「标记本局英雄已通木偶王+」），绝不按普通通关自动勾选。
+  - 推导：「打造一件古董」「打造22件不同的古董」「收集所有纪念品」「全英雄木偶王+」「完成所有成就」按上面的记录自动判定。
 
 游戏服务器上的真实进度读不到，所以这里只是助手自己的记录。按 Steam 账号分开保存
 （GSI 数据里带账号 ID）；还没收到过账号 ID 时记在 default 下。
@@ -20,7 +22,7 @@ from . import achievements as ach
 
 FILE_VERSION = 1  # 新增的字段都是可选的，旧文件照常读（缺的按空记录补上）
 DEFAULT_PROFILE = "default"
-PROFILE_KEYS = ("antiques", "done", "souvenirs")
+PROFILE_KEYS = ("antiques", "done", "souvenirs", "heroes")
 
 
 def _now() -> str:
@@ -28,7 +30,8 @@ def _now() -> str:
 
 
 class Progress:
-    def __init__(self, path: str, defs: dict | None, items: dict, name_of=None, log=print, pools: dict | None = None):
+    def __init__(self, path: str, defs: dict | None, items: dict, name_of=None, log=print, pools: dict | None = None,
+                 hero_name_of=None):
         self.path = path
         self.defs = (defs or {}).get("list") or []
         self.ids = [a["id"] for a in self.defs]
@@ -49,6 +52,13 @@ class Progress:
             self.souvenirs, self.souvenir_source = ach.souvenir_list(items, pools)
         self.souvenir_list_known = self.souvenir_source in ("vdata", "pools") and bool(self.souvenirs)
         self._souvenir_set = set(self.souvenirs)
+        # 「全英雄木偶王+」计入的英雄；旧版 gamedata.json 没有时按商店池现推
+        self.heroes: list[str] = list((defs or {}).get("heroes") or []) or ach.hero_list(pools)
+        self._hero_set = set(self.heroes)
+        self.hero_name_of = hero_name_of or (lambda n: (n or "").replace("npc_dota_hero_", ""))
+        rule = (defs or {}).get("hero_rule") or {}
+        self.hero_min_ascension = rule.get("min_ascension") if isinstance(rule.get("min_ascension"), int) \
+            else ach.PUPPET_KING
         self.lock = threading.Lock()
         self.data = self._load()
 
@@ -149,6 +159,31 @@ class Progress:
             self._save_quietly()
         return True
 
+    def set_hero(self, npc: str, done: bool) -> bool:
+        """手动记 / 取消某个英雄已在木偶王或更高难度下击败科里奥克奇。npc 带 _dc 后缀也认。"""
+        npc = ach.base_hero(npc)
+        if npc not in self._hero_set:
+            return False
+        with self.lock:
+            prof = self._profile()
+            if done:
+                prof["heroes"].setdefault(npc, {"how": "manual", "at": _now()})
+            else:
+                prof["heroes"].pop(npc, None)
+            self._save_quietly()
+        if done:
+            self.log(f"成就记录：{self.hero_name_of(npc)} 已通关木偶王+")
+        return True
+
+    def hero_status(self, npc: str | None) -> dict | None:
+        """当前英雄在「全英雄木偶王+」里的状态：{npc, cn, counted, done}；没有英雄时 None。"""
+        base = ach.base_hero(npc)
+        if not base:
+            return None
+        with self.lock:
+            done = base in self._profile()["heroes"]
+        return {"npc": base, "cn": self.hero_name_of(base), "counted": base in self._hero_set, "done": done}
+
     def set_done(self, aid: str, done: bool) -> bool:
         if aid not in self.ids:
             return False
@@ -173,6 +208,7 @@ class Progress:
             prof = self._profile()
             crafted = {n: v for n, v in prof["antiques"].items() if n in self.antiques}
             collected = {n: dict(v) for n, v in prof["souvenirs"].items() if n in self._souvenir_set}
+            beaten = {n: dict(v) for n, v in prof["heroes"].items() if n in self._hero_set}
             manual = dict(prof["done"])
             account = self.data.get("current")
         count = len(crafted)
@@ -180,6 +216,8 @@ class Progress:
         sv_count = len(collected)
         if self.souvenirs:
             auto[ach.SOUVENIR_ALL] = sv_count >= len(self.souvenirs)
+        if self.heroes:
+            auto[ach.HERO_ALL] = len(beaten) >= len(self.heroes)
         done = {}
         for a in self.defs:
             if a["id"] != ach.ALL:
@@ -215,6 +253,15 @@ class Progress:
                 "items": [{"name": n, "cn": self.name_of(n), "collected": n in collected,
                            "how": (collected.get(n) or {}).get("how"), "at": (collected.get(n) or {}).get("at")}
                           for n in self.souvenirs],
+            },
+            "heroes": {
+                "count": len(beaten),
+                "total": len(self.heroes),
+                "min_ascension": self.hero_min_ascension,
+                "complete": done.get(ach.HERO_ALL, bool(self.heroes) and len(beaten) >= len(self.heroes)),
+                "items": [{"npc": n, "cn": self.hero_name_of(n), "done": n in beaten,
+                           "how": (beaten.get(n) or {}).get("how"), "at": (beaten.get(n) or {}).get("at")}
+                          for n in self.heroes],
             },
             "achievements": rows,
         }

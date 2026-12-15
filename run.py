@@ -180,10 +180,11 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
         return 0
 
     prog = Progress(paths.PROGRESS_JSON, data.get("achievements"), data["items"], name_of=cat.cn,
-                    pools=data.get("pools"))
+                    pools=data.get("pools"), hero_name_of=cat.hero_display)
     s = prog.summary()
     print(f"成就记录：已完成 {s['done_count']}/{s['total']}，古董已打造 {s['antiques']['count']}/{s['antiques']['target']}，"
-          f"纪念品已收集 {s['souvenirs']['count']}/{s['souvenirs']['total']}")
+          f"纪念品已收集 {s['souvenirs']['count']}/{s['souvenirs']['total']}，"
+          f"木偶王+ 已通关英雄 {s['heroes']['count']}/{s['heroes']['total']}")
     app = server.App(cat, cfg["token"], meta={
         "app_version": __version__,
         "client_version": data.get("game", {}).get("client_version"),
@@ -199,7 +200,7 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
     app.gsi_port = cfg["port"]
     app.diag_enabled = diagnose.IS_WIN and bool(dota)
     app.auto_fix_cfg = True
-    app.icons = IconStore(dota, data["items"], data.get("game", {}).get("client_version", ""))
+    app.icons = IconStore(dota, data["items"], data.get("game", {}).get("client_version", ""), heroes=data.get("heroes"))
     # 从这里起热更新要通过 App 换数据：建议缓存失效，并立即推给悬浮窗和详情页
     stats_updater.apply = app.reload_meta
     app.stats_updater = stats_updater

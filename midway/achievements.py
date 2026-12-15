@@ -86,6 +86,29 @@ def souvenir_list(items: dict, pools: dict | None, reqs: list | None = None) -> 
     return sorted(n for n in items if _usable_souvenir(items, n)), "items"
 
 
+def hero_list(pools: dict | None) -> list[str]:
+    """「全英雄木偶王+」计入的英雄：英雄商店池里的全部可用英雄（npc 名，按名字排序）。"""
+    return sorted({h["npc"] for h in (pools or {}).values()
+                   if isinstance(h, dict) and str(h.get("npc") or "").startswith("npc_dota_hero_")})
+
+
+def hero_rule(reqs: list | None) -> dict | None:
+    """beat_ascension_3_all_heroes 的规则：事件前缀、最低难度（4 = 木偶王）、是否要全部英雄。"""
+    r = next((r for r in reqs or [] if r.get("m_sEventActionPrefix") or r.get("m_nMinAscension") is not None), None)
+    if not r:
+        return None
+    lvl = r.get("m_nMinAscension")
+    return {"prefix": r.get("m_sEventActionPrefix"), "condition": r.get("m_eCondition"),
+            "min_ascension": lvl if isinstance(lvl, int) else None, "whole": bool(r.get("m_bRequireWholeCollection"))}
+
+
+def base_hero(npc: str | None) -> str | None:
+    """GSI 里活动英雄可能带 _dc 后缀（npc_dota_hero_axe_dc），换回商店池里的名字。"""
+    if not npc:
+        return None
+    return npc[:-3] if npc.endswith("_dc") else npc
+
+
 def build(vpk, loc_cn: dict, loc_en: dict, items: dict, log=print, pools: dict | None = None) -> dict:
     ids: list[str] = []
     antiques: list[str] = []
@@ -128,4 +151,5 @@ def build(vpk, loc_cn: dict, loc_en: dict, items: dict, log=print, pools: dict |
     return {"source": source, "list": out, "antiques": antiques,
             "souvenirs": souvenirs, "souvenir_source": sv_source,
             "souvenir_rule": {"type": sv_req.get("m_eType"), "whole": bool(sv_req.get("m_bRequireWholeCollection"))}
-            if sv_req else None}
+            if sv_req else None,
+            "heroes": hero_list(pools), "hero_rule": hero_rule(reqs.get(HERO_ALL))}

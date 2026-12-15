@@ -8,13 +8,16 @@ import threading
 from . import kv3, paths, vtex
 from .vpk import VPK
 
-NAME_RE = re.compile(r"^item_[a-z0-9_]+$")
+NAME_RE = re.compile(r"^(item|npc_dota_hero)_[a-z0-9_]+$")  # 物品图标，以及活动英雄的小头像
 MAX_HEIGHT = 128
 
 
 class IconStore:
-    def __init__(self, dota_dir: str | None, items: dict, version: str = "", root: str | None = None):
+    def __init__(self, dota_dir: str | None, items: dict, version: str = "", root: str | None = None,
+                 heroes: dict | None = None):
         self.items = items
+        # 英雄头像（gamedata heroes[npc].icon，「全英雄木偶王+」面板用）和物品图标走同一套解码、缓存
+        self.heroes = {k: v for k, v in (heroes or {}).items() if isinstance(v, dict) and v.get("icon")}
         gp = paths.game_paths(dota_dir) if dota_dir else {}
         self.main_vpk = gp.get("main_vpk")
         self.addon = gp.get("addon")
@@ -24,8 +27,11 @@ class IconStore:
         self._lock = threading.Lock()
         self._failed: set = set()
 
+    def _entry(self, name: str) -> dict:
+        return (self.heroes.get(name) if name.startswith("npc_dota_hero_") else self.items.get(name)) or {}
+
     def has(self, name: str) -> bool:
-        return bool((self.items.get(name) or {}).get("icon"))
+        return bool(self._entry(name).get("icon"))
 
     def png(self, name: str, height: int = 0) -> bytes | None:
         """返回 PNG 字节；height 为 0 时是原尺寸（88×64），否则按高度等比缩放。拿不到时返回 None。"""
@@ -41,7 +47,7 @@ class IconStore:
             if data is not None or (name, h) in self._failed:
                 return data
             try:
-                w, hh, rgba = vtex.decode(self._source_bytes(self.items[name]["icon"]))
+                w, hh, rgba = vtex.decode(self._source_bytes(self._entry(name)["icon"]))
                 if w == 0:  # 内嵌 PNG，原样返回
                     data = rgba
                 else:

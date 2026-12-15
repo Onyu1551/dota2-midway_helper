@@ -249,6 +249,19 @@ def route_rows(adv: dict, limit: int = ROUTE_MAX) -> list[dict]:
     return rows
 
 
+def puppet_line(adv: dict) -> list | None:
+    """悬浮面板里「全英雄木偶王+」的一行克制提示：只在本局英雄计入、还没记过通关、成就也没完成时显示。
+    GSI 不给难度，助手不会自动记，提示去详情页点一下。"""
+    hero = adv.get("hero") or {}
+    pk = hero.get("puppet") or {}
+    heroes = (adv.get("progress") or {}).get("heroes") or {}
+    if not pk.get("counted") or pk.get("done") or heroes.get("complete"):
+        return None
+    tail = "（这局打通了木偶王+就在详情页点「标记本局英雄」）" if pk.get("post_game") else ""
+    return [("成就：木偶王+ ", "dim"), ("本局英雄未通关", "warn"),
+            (f" · 已通关 {heroes.get('count', 0)}/{heroes.get('total', 0)}", "dim")] + ([(tail, "dim")] if tail else [])
+
+
 def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5, max_watch: int = 5) -> dict:
     """把建议数据整理成悬浮图标和面板要显示的内容。纯函数，不依赖 tkinter，便于测试。
 
@@ -398,6 +411,9 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
         if anti and not anti.get("complete"):
             lines.append([("成就：打造古董 ", "dim"), (f"{anti.get('count', 0)}/{anti.get('target', 0)}", "gold"),
                           ("（标「成就+1」的是还没打造过的）", "dim")])
+        pk = puppet_line(adv)
+        if pk:
+            lines.append(pk)
     elif state == "wait":
         lines.append([("收不到数据时，可以点「详情」用手动模式输入物品。", "dim")])
 

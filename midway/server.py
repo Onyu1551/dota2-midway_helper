@@ -25,7 +25,8 @@ BAD_TOKEN_NOTE_SEC = 60
 MAX_GSI_BODY = 2 * 1024 * 1024
 MAX_API_BODY = 64 * 1024
 # 改成就记录的接口：/api/progress 的类型写在请求体 type 里；后面几个由路径决定类型
-PROGRESS_ROUTES = {"/api/progress": None, "/api/progress/souvenir": "souvenir"}
+PROGRESS_ROUTES = {"/api/progress": None, "/api/progress/souvenir": "souvenir", "/api/progress/hero": "hero"}
+POST_GAME = "DOTA_GAMERULES_STATE_POST_GAME"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
                  ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
@@ -305,6 +306,10 @@ class App:
             ok = self.progress.set_antique(key, value)
         elif kind == "souvenir":
             ok = self.progress.set_souvenir(key, value)
+        elif kind == "hero":
+            if key in ("current", ""):  # 「标记本局英雄已通木偶王+」：用当前英雄
+                key = (self._current_state()[1] or {}).get("hero_name") or ""
+            ok = self.progress.set_hero(key, value)
         elif kind == "achievement":
             ok = self.progress.set_done(key, value)
         else:
@@ -436,6 +441,17 @@ class App:
         注意：analyze 返回的嵌套列表来自缓存，修改前要先复制。"""
         summary = self.progress.summary()
         out["progress"] = summary
+        # 本局英雄在「全英雄木偶王+」里的状态。GSI 不给难度，所以只提示、给一键确认，绝不自动勾选；
+        # 对局结束（POST_GAME）时 post_game = True，详情页把确认按钮放得更显眼
+        npc = (out.get("hero") or {}).get("npc")
+        cur = self.progress.hero_status(npc) if npc else None
+        if cur:
+            gs = ((self.gsi_state or {}).get("map") or {}).get("game_state") if out.get("status", {}).get("mode") != "manual" \
+                else None
+            cur["post_game"] = gs == POST_GAME
+        summary["heroes"]["current"] = cur
+        if cur and out.get("hero"):
+            out["hero"] = dict(out["hero"], puppet=cur)
         anti = summary["antiques"]
         pending = set() if anti["complete"] else {it["name"] for it in anti["items"] if not it["crafted"]}
         for key in ("craftable", "ready", "near", "watch", "pool_antiques"):

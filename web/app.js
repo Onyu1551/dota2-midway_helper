@@ -70,6 +70,16 @@ function heroMeta(adv) {
     + (m.n5 ? `；社区难度 5+ 胜利构筑 ${fmt(m.n5)} 条` : '') + (m.low_sample ? '。样本较少，仅供参考' : '');
   return `<span title="${esc(title)}">出场 ${pctText(m.share)} · 通关 ${pctText(m.clear)}</span>`;
 }
+// 英雄栏里「全英雄木偶王+」的小提示和一键记录按钮（GSI 不给难度，只能玩家自己确认）
+function puppetTag(adv) {
+  const pk = adv.hero && adv.hero.puppet;
+  const hs = adv.progress && adv.progress.heroes;
+  if (!pk || !pk.counted || !hs) return '';
+  if (pk.done) return '<span class="pk-tag ok" title="已记录：这个英雄在木偶王或更高难度下击败过科里奥克奇">木偶王+ 已通关</span>';
+  if (hs.complete) return '';
+  return `<span class="pk-tag" title="「使用所有英雄在木偶王或更高难度下击败科里奥克奇」还差这个英雄（已通关 ${hs.count}/${hs.total}）">木偶王+ 未通关</span>`
+    + `<button type="button" class="pk-btn${pk.post_game ? ' hot' : ''}" data-puppet="current" title="用这个英雄在木偶王或更高难度下击败了科里奥克奇时点一下。助手读不到难度，不会自动记">${pk.post_game ? '刚打通木偶王+？点此记录' : '标记本局英雄已通木偶王+'}</button>`;
+}
 
 // ---------- 小部件 ----------
 const ACH_BADGE = '<span class="badge ach" title="还没打造过，做出来「打造古董」成就 +1">成就+1</span>';
@@ -699,6 +709,7 @@ function renderAch(adv) {
     return `<span class="chip toggle ${it.crafted ? 'have' : ''}" data-antique="${esc(it.name)}" title="${esc(tip)}">${ICO(it.name, 'ico-s')}${esc(it.cn)}</span>`;
   }).join('') + '</div>';
   html += renderSouvenirPanel(p.souvenirs);
+  html += renderHeroPanel(p.heroes);
   const rows = p.achievements.filter(r => !(hideDone && r.done));
   html += '<div class="ach-list">' + rows.map(r => {
     const tag = r.auto ? '<span class="badge pool">自动完成</span>' : (r.auto_kind ? '<span class="badge" title="条件达成后自动勾选">自动</span>' : '');
@@ -750,6 +761,38 @@ function renderSouvenirPanel(sv) {
   return html + '</div>';
 }
 
+// 「全英雄通关木偶王+」面板：31 位英雄头像卡片，本局英雄高亮；GSI 不给难度，只能手动记
+const heroState = { missing: localStorage.getItem('ach:heroMissing') === '1', q: '' };
+function renderHeroPanel(hs) {
+  if (!hs || !hs.total) return '';
+  const q = heroState.q.trim().toLowerCase();
+  const cur = hs.current && hs.current.counted ? hs.current : null;
+  let html = `<div class="coll-panel" id="hero-panel"><div class="coll-head">`
+    + `<span class="coll-title">全英雄通关木偶王+</span><span class="dim">（击败科里奥克奇）</span>`
+    + `<span class="coll-count${hs.complete ? ' yes' : ''}">已通关 <b>${hs.count}</b> / ${hs.total}</span></div>`
+    + `<div class="coll-bar"><i style="width:${Math.round(hs.count / hs.total * 1000) / 10}%"></i></div>`;
+  if (cur) {
+    html += `<div class="pk-cur${cur.done ? ' ok' : ''}${cur.post_game && !cur.done ? ' hot' : ''}"><b>本局英雄 · ${esc(cur.cn)}</b>`
+      + `<span>${cur.done ? '已通关木偶王+' : '未通关木偶王+'}</span>`
+      + (cur.done ? '' : `<button type="button" class="pk-btn${cur.post_game ? ' hot' : ''}" data-puppet="current">标记本局英雄已通木偶王+</button>`)
+      + '</div>';
+  }
+  html += '<div class="sub dim">游戏数据里没有当前难度，助手不会把低难度通关当成木偶王+。用某个英雄在木偶王或更高难度下赢了以后点一下它（或上面的按钮）记下，再点取消。</div>';
+  const list = hs.items.filter(it => !(heroState.missing && it.done) && (!q || [it.cn, it.npc.replace('npc_dota_hero_', '')].some(t => String(t).toLowerCase().includes(q))));
+  html += `<div class="coll-tools"><input type="search" id="hero-q" class="coll-q" placeholder="搜索英雄" value="${esc(heroState.q)}">`
+    + `<label class="hide-done"><input type="checkbox" id="hero-missing"${heroState.missing ? ' checked' : ''}> 只看未通关</label>`
+    + `<span class="dim">${list.length} 位</span></div>`;
+  html += '<div class="coll-grid hero-grid">' + list.map(it => {
+    const isCur = cur && cur.npc === it.npc;
+    const tip = (it.done ? `已通关木偶王+（${it.how === 'manual' ? '手动' : '已记录'}${it.at ? ' · ' + it.at : ''}），点击取消` : '未通关木偶王+，点击标记') + (isCur ? '。本局英雄' : '');
+    return `<button type="button" class="coll-card${it.done ? ' have' : ''}${isCur ? ' cur' : ''}" data-hero="${esc(it.npc)}" title="${esc(tip)}">`
+      + `<span class="coll-ico"><img class="ico-hero" src="/icons/${encodeURIComponent(it.npc)}.png" alt="" loading="lazy" onerror="this.remove()"></span>`
+      + `<span class="coll-name">${esc(it.cn)}</span><span class="coll-tag">${isCur ? '本局 · ' : ''}${it.done ? '✓ 已通关' : '未通关'}</span></button>`;
+  }).join('') + '</div>';
+  if (!list.length) html += `<div class="empty">${heroState.missing && !q ? '全部英雄都通关了。' : '没有匹配的英雄。'}</div>`;
+  return html + '</div>';
+}
+
 // 整个成就区每次推送都重画：正在搜索框里打字时，重画后把焦点和光标放回去
 function renderAchKeepFocus(adv) {
   const body = $('#sec-ach .body');
@@ -780,6 +823,11 @@ $('#sec-ach .body').addEventListener('click', ev => {
     sv.classList.toggle('have');  // 先在页面上切换，推送回来再按服务器的结果画
     postProgress({ id: sv.dataset.souvenir, value: sv.classList.contains('have') }, '/api/progress/souvenir');
   }
+  const hero = ev.target.closest('[data-hero]');
+  if (hero) {
+    hero.classList.toggle('have');
+    postProgress({ id: hero.dataset.hero, value: hero.classList.contains('have') }, '/api/progress/hero');
+  }
   const fold = ev.target.closest('[data-fold="sv"]');
   if (fold) {
     svState.open = !svState.open;
@@ -798,6 +846,7 @@ $('#sec-ach .body').addEventListener('input', ev => {
 });
 function onCollSearch(el) {
   if (el.id === 'sv-q') svState.q = el.value;
+  else if (el.id === 'hero-q') heroState.q = el.value;
   else return;
   if (last) renderAchKeepFocus(last);
 }
@@ -806,6 +855,10 @@ $('#sec-ach .body').addEventListener('change', ev => {
   if (t.id === 'ach-hide') {
     hideDone = t.checked;
     localStorage.setItem('ach:hideDone', hideDone ? '1' : '0');
+    if (last) renderAchKeepFocus(last);
+  } else if (t.id === 'hero-missing') {
+    heroState.missing = t.checked;
+    localStorage.setItem('ach:heroMissing', heroState.missing ? '1' : '0');
     if (last) renderAchKeepFocus(last);
   } else if (t.id === 'sv-missing') {
     svState.missing = t.checked;
@@ -829,6 +882,7 @@ function render(adv) {
     : (st.mode === 'manual' ? '手动模式（未选英雄）' : '等待游戏数据…');
   $('#gold').textContent = adv.gold != null ? `${fmt(adv.gold)} 金` : '';
   $('#hero-meta').innerHTML = heroMeta(adv);
+  $('#hero-puppet').innerHTML = puppetTag(adv);
   $('#notes').innerHTML = (st.notes || []).map(n => `<div class="note">${esc(n)}</div>`).join('');
 
   $('#sec-watch .body').innerHTML = renderWatch(adv);
@@ -1010,3 +1064,11 @@ function connect() {
 
 loadCatalog().catch(e => toast('加载物品列表失败：' + e));
 connect();
+
+// 「标记本局英雄已通木偶王+」（英雄栏和成就区都有）：服务器按当前英雄记
+document.addEventListener('click', ev => {
+  const b = ev.target.closest('[data-puppet]');
+  if (!b) return;
+  b.disabled = true;
+  postProgress({ id: 'current', value: true }, '/api/progress/hero').then(() => toast('已记录：本局英雄通关木偶王+'));
+});
