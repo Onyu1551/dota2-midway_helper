@@ -12,6 +12,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from . import itemsearch
 from .metastats import MetaStats
 
 BAG_LOCS = ("inventory", "backpack", "stash")
@@ -437,6 +438,10 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
         "pool_owned": pool_owned,
         "pool_items": [{"name": n, "cn": cat.cn(n), "price": cat.price(n), "owned": owned[n] > 0,
                         "watched": n in watch_set, "pick": pick(n)} for n in pool_items],
+        # 不在本英雄商店池里、但全模式能收藏的成品和古董：「商店选装」搜索时补在后面，方便收藏任何装备
+        "pool_others": [{"name": n, "cn": cat.cn(n), "en": cat.items[n].get("en") or "", "kind": cat.kind(n),
+                         "price": cat.price(n), "owned": owned[n] > 0, "watched": n in watch_set, "pick": pick(n)}
+                        for n in itemsearch.collectible(cat) if n not in pool] if hero else [],
         "pool_souvenirs": {k: [{"name": n, "cn": cat.cn(n), "pick": cat.meta.souvenir(npc, n)} for n in pools.get(src) or []]
                            for k, src in (("main", "souvenirs"), ("flex", "flex_souvenirs"))},
         "limited": limited,
@@ -541,6 +546,7 @@ def analyze(cat: Catalog, state: dict, watch: list[str] | tuple = ()) -> dict:
         "pool_antiques": static["pool_antiques"],
         "pool_owned": static["pool_owned"],
         "pool_items": [dict(p, affordable=afford(p["price"])) for p in static["pool_items"]],
+        "pool_others": static["pool_others"],
         "pool_souvenirs": static["pool_souvenirs"],
         "limited": _limited_view(cat, static["limited"], gold),
         "shop_weights": cat.shop.get("weights") or {},

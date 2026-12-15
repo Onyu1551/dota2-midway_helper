@@ -257,6 +257,29 @@ button.shop-tile, button.shop-tile:hover, button.shop-tile:active, button.shop-t
 .shop-tile:hover .tile-name { color: var(--text); }
 .shop-tile.on .tile-name { color: #f4d586; }
 .shop-tile.owned .tile-name { color: #9be2bf; }
+.shop-group.other .shop-head { color: var(--dim); }
+.shop-none { padding: 10px 0 4px; text-align: center; color: #6b7385; }
+
+/* 商店池顶部的搜索栏：黑曜石输入框 + CSS 放大镜，聚焦时暗金描边；有字时显示 × */
+.pool-search { display: flex; align-items: center; gap: 7px; margin: 6px 0 4px; padding: 0 3px 0 10px; height: 30px;
+  min-width: 0; border-radius: 8px; background: #0a0d14; border: 1px solid var(--line-solid);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .35); transition: var(--ease); }
+.pool-search:hover { border-color: #343c4f; }
+.pool-search:focus-within { border-color: var(--gold-edge); box-shadow: 0 0 0 2px rgba(231, 189, 95, .12), inset 0 1px 2px rgba(0, 0, 0, .35); }
+.pool-search[hidden], .ps-clear[hidden] { display: none; }
+.ps-ico { position: relative; flex: none; width: 13px; height: 13px; }
+.ps-ico::before { content: ''; position: absolute; left: 0; top: 0; width: 7px; height: 7px; border: 1.6px solid var(--dim);
+  border-radius: 50%; transition: border-color .15s; }
+.ps-ico::after { content: ''; position: absolute; left: 8.5px; top: 9px; width: 5px; height: 1.8px; border-radius: 1px;
+  background: var(--dim); transform: rotate(45deg); transform-origin: 0 50%; transition: background .15s; }
+.pool-search:focus-within .ps-ico::before { border-color: var(--gold); }
+.pool-search:focus-within .ps-ico::after { background: var(--gold); }
+.pool-search .ps-input, .pool-search .ps-input:focus { flex: 1; min-width: 0; height: 100%; margin: 0; padding: 0;
+  border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--text); }
+.pool-search .ps-input::placeholder { color: #626b7e; }
+button.ps-clear { flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent;
+  color: var(--dim); font-size: 17px; line-height: 22px; }
+button.ps-clear:hover { color: #f4d586; background: rgba(231, 189, 95, .10); }
 
 /* 悬浮窗大小：暗金刻度滑块 + 百分比 + 常用档位 */
 .fs-box { margin: 4px 0 8px; padding: 9px 10px 8px; border-radius: 9px; border: 1px solid rgba(231, 189, 95, .16);

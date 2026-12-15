@@ -822,5 +822,186 @@ class ShopGridPanelTest(unittest.TestCase):
             self.assertGreaterEqual(cols, 3)
 
 
+class ShopGridSearchPanelTest(unittest.TestCase):
+    """图标墙顶部的搜索栏：输入即过滤、刷新面板不重建输入框、点过滤结果收藏、Esc 退出并恢复不抢焦点。"""
+
+    def make(self, **kw):
+        import tkinter as tk
+        app = _GridApp(**kw)
+        try:
+            fl = floater.Floater(app, open_details=lambda: None, cfg=app.cfg, use_hotkeys=False, log=lambda *a: None)
+        except tk.TclError as e:
+            self.skipTest(f"没有可用的 Tk 显示：{e}")
+        self.addCleanup(fl.root.destroy)
+        fl.refresh(force=True)
+        fl.toggle()
+        fl.root.update()
+        return app, fl
+
+    def type(self, fl, text):
+        fl.search_entry.delete(0, "end")
+        fl.search_entry.insert(0, text)
+        fl.root.update()
+
+    def names(self, fl):
+        return [t["name"] for t in fl._grid_tiles]
+
+    def click(self, fl, name):
+        t = next(t for t in fl._grid_tiles if t["name"] == name)
+        x0, y0, x1, y1 = t["rect"]
+        fl.grid_cv.event_generate("<ButtonRelease-1>", x=(x0 + x1) // 2, y=(y0 + y1) // 2)
+        fl.root.update()
+
+    def test_layout_on_top_of_grid(self):
+        app, fl = self.make()
+        ent, bar = fl.search_entry, fl._search_bar
+        self.assertIsNotNone(ent)
+        self.assertIn(str(fl.grid_box), fl.txt.window_names())
+        # 搜索栏在折叠头下面、图标网格上面，不超出文字区
+        head_y = fl.txt.bbox(fl.txt.search("商店选装", "1.0"))[1]
+        self.assertGreater(fl.grid_box.winfo_rooty(), fl.txt.winfo_rooty() + head_y)
+        self.assertLess(bar.winfo_rooty() + bar.winfo_height(), fl.grid_cv.winfo_rooty() + 1)
+        self.assertLessEqual(bar.winfo_width(), fl.txt.winfo_width())
+        self.assertEqual(ent.cget("bg"), floater.SEARCH_BG)
+        self.assertEqual(int(ent.cget("highlightthickness")), 0)
+        self.assertEqual(fl._search_ph.cget("text"), "搜索装备（中/英）…")
+        self.assertTrue(fl._search_ph.winfo_ismapped())  # 没字时显示占位提示
+        self.assertFalse(fl._search_clear.winfo_ismapped())  # 没字时不显示 ×
+        # 字号、高度随悬浮窗大小等比缩放
+        h1 = bar.winfo_height()
+        fl.set_scale(1.5)
+        fl.root.update()
+        self.assertIs(fl.search_entry, ent)
+        self.assertEqual(str(ent.cget("font")), str(fl.f_body))
+        self.assertEqual(fl.f_body.cget("size"), floater.metrics(fl.dpi_scale, 1.5)["fonts"]["body"])
+        self.assertGreater(bar.winfo_height(), h1 * 1.3)
+
+    def test_typing_filters_without_rebuilding_entry(self):
+        app, fl = self.make()
+        ent = fl.search_entry
+        self.type(fl, "丁")
+        self.assertEqual(self.names(fl), ["item_d"])
+        self.assertTrue(fl._search_clear.winfo_ismapped())
+        self.assertFalse(fl._search_ph.winfo_ismapped())
+        self.type(fl, "APEX")  # 英文名大小写不敏感（测试数据里极没有英文名，按内部名 item_apex 命中）
+        self.assertEqual(self.names(fl), ["item_apex"])
+        ent.icursor(2)
+        fl.refresh(force=True)  # 定时刷新：输入框原地保留，搜索词和光标都在
+        fl.root.update()
+        self.assertIs(fl.search_entry, ent)
+        self.assertTrue(ent.winfo_exists())
+        self.assertEqual(ent.get(), "APEX")
+        self.assertEqual(ent.index("insert"), 2)
+        self.assertEqual(self.names(fl), ["item_apex"])
+        self.assertIn("▾ 商店选装", fl.txt.get("1.0", "end"))
+
+    def test_others_group_and_click_to_watch(self):
+        app, fl = self.make()
+        ent = fl.search_entry
+        self.type(fl, "斗篷")  # 不在本英雄池的古董
+        self.assertEqual(self.names(fl), ["item_cloak"])
+        self.assertEqual(fl._grid_shown["groups"][0]["title"], "其他装备（不在本英雄池）")
+        self.click(fl, "item_cloak")
+        self.assertEqual(app.toggled, ["item_cloak"])
+        self.assertIs(fl.search_entry, ent)
+        self.assertEqual(ent.get(), "斗篷")
+        t = fl._grid_tiles[0]
+        self.assertTrue(t["watched"])
+        self.assertEqual(fl.grid_cv.itemcget(t["border"], "outline"), floater.C["gold"])
+        self.assertIn("已收藏 1", fl.txt.get("1.0", "end"))
+        self.assertIn("关注", fl.txt.get("1.0", "end"))
+
+    def test_no_match_and_clear_restores(self):
+        app, fl = self.make()
+        before = self.names(fl)
+        self.type(fl, "zzzz")
+        self.assertEqual(fl._grid_tiles, [])
+        texts = [fl.grid_cv.itemcget(i, "text") for i in fl.grid_cv.find_all() if fl.grid_cv.type(i) == "text"]
+        self.assertEqual(texts, ["没有找到匹配的装备"])
+        fl._search_clear.event_generate("<ButtonRelease-1>")
+        fl.root.update()
+        self.assertEqual(fl.search_query(), "")
+        self.assertEqual(self.names(fl), before)  # 清空后回到本英雄商店池分组
+        self.assertTrue(fl._search_ph.winfo_ismapped())
+
+    def test_new_hero_clears_search(self):
+        app, fl = self.make()
+        self.type(fl, "丁")
+        app.hero = None
+        fl.refresh(force=True)
+        fl.root.update()
+        self.assertEqual(fl.search_query(), "")
+
+    def ex(self, fl):
+        ov = floater.overlay
+        return ov._user32.GetWindowLongPtrW(fl.panel_hwnd, ov.GWL_EXSTYLE)
+
+    @unittest.skipUnless(floater.overlay.IS_WIN, "只在 Windows 上有 WS_EX_NOACTIVATE")
+    def test_focus_only_while_searching(self):
+        import ctypes
+        from ctypes import wintypes
+        ov = floater.overlay
+        get = ctypes.windll.user32.GetLayeredWindowAttributes
+        get.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.COLORREF), ctypes.POINTER(ctypes.c_ubyte),
+                        ctypes.POINTER(wintypes.DWORD)]
+
+        def alpha():
+            k, a, f = wintypes.COLORREF(), ctypes.c_ubyte(), wintypes.DWORD()
+            self.assertTrue(get(fl.panel_hwnd, ctypes.byref(k), ctypes.byref(a), ctypes.byref(f)))
+            return a.value
+
+        app, fl = self.make()
+        fl.set_opacity(0.7)
+        a70 = int(round(0.7 * 255))
+        self.assertTrue(self.ex(fl) & ov.WS_EX_NOACTIVATE)
+        # 平时点图标收藏：不获焦
+        self.click(fl, "item_d")
+        self.assertFalse(fl._search_active)
+        self.assertTrue(self.ex(fl) & ov.WS_EX_NOACTIVATE)
+        # 点搜索框：临时允许获焦，置顶和不透明度不变
+        fl.search_entry.event_generate("<ButtonPress-1>", x=5, y=5)
+        fl.root.update()
+        self.assertTrue(fl._search_active)
+        self.assertFalse(self.ex(fl) & ov.WS_EX_NOACTIVATE)
+        self.assertTrue(self.ex(fl) & ov.WS_EX_TOPMOST)
+        self.assertEqual(alpha(), a70)
+        self.assertEqual(fl._search_bar.cget("highlightbackground"), floater.C["btn_on_line"])
+        self.type(fl, "极")
+        self.assertEqual(self.names(fl), ["item_apex"])
+        self.click(fl, "item_apex")  # 输入状态下点过滤结果收藏：搜索词保留
+        self.assertEqual(app.toggled[-1], "item_apex")
+        self.assertEqual(fl.search_query(), "极")
+        # Esc：清空搜索词、退出输入，恢复 WS_EX_NOACTIVATE
+        self.assertTrue(fl.search_entry.bind("<Escape>"))  # 按键事件只发给有焦点的窗口，测试里直接调用处理函数
+        self.assertEqual(fl._search_escape(), "break")
+        fl.root.update()
+        self.assertFalse(fl._search_active)
+        self.assertEqual(fl.search_query(), "")
+        self.assertTrue(self.ex(fl) & ov.WS_EX_NOACTIVATE)
+        self.assertTrue(self.ex(fl) & ov.WS_EX_TOPMOST)
+        self.assertEqual(alpha(), a70)
+        self.assertEqual(fl._search_bar.cget("highlightbackground"), floater.C["line"])
+        # 失焦（点回游戏）：恢复，搜索词保留
+        fl._search_activate()
+        self.type(fl, "丁")
+        fl.panel.focus_set()
+        fl._check_search_focus()
+        self.assertFalse(fl._search_active)
+        self.assertTrue(self.ex(fl) & ov.WS_EX_NOACTIVATE)
+        self.assertEqual(fl.search_query(), "丁")
+        # 收起面板：恢复
+        fl._search_activate()
+        self.assertFalse(self.ex(fl) & ov.WS_EX_NOACTIVATE)
+        fl.toggle()
+        self.assertFalse(fl._search_active)
+        self.assertTrue(self.ex(fl) & ov.WS_EX_NOACTIVATE)
+        # 鼠标穿透开着时不进入输入状态
+        fl.toggle()
+        fl.root.update()
+        fl.set_click_through(True)
+        fl._search_activate()
+        self.assertFalse(fl._search_active)
+
+
 if __name__ == "__main__":
     unittest.main()

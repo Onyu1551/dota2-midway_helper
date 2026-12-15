@@ -214,6 +214,9 @@ class ServerTest(unittest.TestCase):
         cat = json.loads(get(self.base + "/api/catalog")[1])
         self.assertEqual(cat["heroes"][0]["id"], "hero_x")
         self.assertIn("item_apex", [i["name"] for i in cat["items"]])
+        # 详情页搜索和悬浮面板用同一份别名表、同一个「其他装备」上限
+        self.assertEqual(cat["search"]["aliases"]["item_greater_crit"], ["大炮"])
+        self.assertEqual(cat["search"]["other_limit"], 14)
 
 
 class DiagnosisAppTest(unittest.TestCase):

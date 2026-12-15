@@ -43,6 +43,13 @@ if IS_WIN:
     _user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     _user32.FindWindowW.restype = wintypes.HWND
     _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+    _user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    _user32.AttachThreadInput.restype = wintypes.BOOL
     _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD]
@@ -64,6 +71,7 @@ if IS_WIN:
                                                      ctypes.POINTER(wintypes.DWORD)]
     _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0010, 0x0020
@@ -175,6 +183,60 @@ def make_overlay_window(widget) -> int | None:
     _user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
     return hwnd
+
+
+def focus_style(ex: int, focusable: bool) -> int:
+    """扩展样式里 WS_EX_NOACTIVATE 的开关：focusable=True 时去掉（窗口能被激活、接收键盘和输入法），
+    False 时加回（点击不抢焦点）。其他位（置顶、工具窗口、分层、穿透）原样保留。纯函数，便于测试。"""
+    return (ex & ~WS_EX_NOACTIVATE) if focusable else (ex | WS_EX_NOACTIVATE)
+
+
+def allow_focus(hwnd: int | None, on: bool, opacity=None) -> bool:
+    """临时允许 / 恢复禁止悬浮窗获得键盘焦点（切换 WS_EX_NOACTIVATE）。
+    on=True：去掉 WS_EX_NOACTIVATE 并把窗口激活到前台（玩家刚点了窗口，系统允许本进程设前台），
+    这样搜索框能打英文和中文（含输入法）；on=False：加回 WS_EX_NOACTIVATE，之后点击又不抢游戏焦点。
+    两种情况都重新置顶；是分层窗口时按当前不透明度 opacity 重设分层属性，不会变回完全不透明。返回是否处理了。"""
+    if not (IS_WIN and hwnd):
+        return False
+    ex = _user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    want = focus_style(ex, on)
+    if want != ex:
+        _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want)
+    _user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    if opacity is not None and want & WS_EX_LAYERED:
+        _user32.SetLayeredWindowAttributes(hwnd, *layered_attrs(opacity))
+    if on:
+        activate(hwnd)
+    return True
+
+
+def activate(hwnd: int | None) -> bool:
+    """把窗口设为前台窗口（激活）；窗口已经不在了、或者系统不允许时返回 False。"""
+    if not (IS_WIN and hwnd) or not _user32.IsWindow(hwnd):
+        return False
+    if _user32.SetForegroundWindow(hwnd) and _user32.GetForegroundWindow() == hwnd:
+        return True
+    # 系统的前台锁有时不让后台进程直接设前台（即使玩家刚点了这个窗口）：
+    # 临时把本线程的输入状态和当前前台窗口的线程连起来再设一次，设完马上断开
+    fg = _user32.GetForegroundWindow()
+    me = _kernel32.GetCurrentThreadId()
+    other = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = bool(other and other != me and _user32.AttachThreadInput(me, other, True))
+    try:
+        _user32.BringWindowToTop(hwnd)
+        _user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            _user32.AttachThreadInput(me, other, False)
+    return _user32.GetForegroundWindow() == hwnd
+
+
+def foreground_window() -> int | None:
+    """当前前台窗口的句柄；非 Windows 时为 None。"""
+    if not IS_WIN:
+        return None
+    return _user32.GetForegroundWindow() or None
 
 
 def alpha_byte(opacity) -> int:

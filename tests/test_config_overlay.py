@@ -136,7 +136,18 @@ class _FakeUser32:
         return 1
 
     def SetWindowPos(self, *a):
+        self.pos = getattr(self, "pos", []) + [a]
         return 1
+
+    def IsWindow(self, hwnd):
+        return 1
+
+    def SetForegroundWindow(self, hwnd):
+        self.fg = hwnd
+        return 1
+
+    def GetForegroundWindow(self):
+        return getattr(self, "fg", None)
 
 
 class OverlayOpacityTest(unittest.TestCase):
@@ -209,6 +220,37 @@ class OverlayOpacityTest(unittest.TestCase):
         u = self.fake(0)
         overlay.make_frame_window(1, (0xff, 0x00, 0xfe))
         self.assertEqual(u.lwa, [(0x00fe00ff, 255, overlay.LWA_COLORKEY)])
+
+    def test_focus_style_only_touches_noactivate(self):
+        base = overlay.WS_EX_TOPMOST | overlay.WS_EX_TOOLWINDOW | overlay.WS_EX_LAYERED | overlay.WS_EX_TRANSPARENT
+        ex = base | overlay.WS_EX_NOACTIVATE
+        self.assertEqual(overlay.focus_style(ex, True), base)
+        self.assertEqual(overlay.focus_style(base, False), ex)
+        self.assertEqual(overlay.focus_style(ex, False), ex)
+
+    def test_allow_focus_toggles_noactivate_keeps_topmost_and_opacity(self):
+        """搜索框获焦：临时去掉 WS_EX_NOACTIVATE 并激活；恢复时加回。两次都重新置顶，分层属性按当前不透明度重设。"""
+        style = overlay.WS_EX_NOACTIVATE | overlay.WS_EX_TOOLWINDOW | overlay.WS_EX_TOPMOST
+        u = self.fake(style)
+        overlay.set_opacity(7, 0.6)
+        self.assertTrue(overlay.allow_focus(7, True, 0.6))
+        self.assertFalse(u.ex & overlay.WS_EX_NOACTIVATE)
+        self.assertTrue(u.ex & overlay.WS_EX_TOPMOST and u.ex & overlay.WS_EX_TOOLWINDOW and u.ex & overlay.WS_EX_LAYERED)
+        self.assertEqual(u.fg, 7)  # 激活到前台
+        self.assertEqual(u.pos[-1][2:], (0, 0, 0, 0, overlay.SWP_NOMOVE | overlay.SWP_NOSIZE | overlay.SWP_NOACTIVATE
+                                         | overlay.SWP_FRAMECHANGED))
+        self.assertEqual(u.lwa[-1], (0, 153, overlay.LWA_ALPHA))
+        u.fg = None
+        self.assertTrue(overlay.allow_focus(7, False, 0.6))
+        self.assertTrue(u.ex & overlay.WS_EX_NOACTIVATE)
+        self.assertIsNone(u.fg)  # 恢复时不抢前台
+        self.assertEqual(len(u.pos), 2)
+        self.assertEqual(u.lwa[-1], (0, 153, overlay.LWA_ALPHA))
+        self.assertFalse(overlay.allow_focus(None, True))
+        # 普通（非分层）窗口不设分层属性
+        u2 = self.fake(overlay.WS_EX_NOACTIVATE)
+        overlay.allow_focus(3, True, 1.0)
+        self.assertEqual(u2.lwa, [])
 
 
 class DisplayModeTest(unittest.TestCase):

@@ -14,7 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import advisor, config, diagnose, gsi, overlay, paths
+from . import advisor, config, diagnose, gsi, itemsearch, overlay, paths
 from .progress import Progress
 from .watchlist import Watchlist
 
@@ -443,7 +443,9 @@ class App:
         items.sort(key=lambda x: (x["kind"] != "antique", x["kind"] in ("recipe", "souvenir"), x["cost"]))
         heroes = [{"id": h["id"], "npc": h["npc"], "cn": h["cn"], "en": h["en"]} for h in self.cat.heroes.values()]
         return {"items": items, "heroes": heroes, "aug_tiers": self.cat.aug_tiers, "shop": self.cat.shop,
-                "pool_source": self.cat.pool_source}
+                "pool_source": self.cat.pool_source,
+                # 「商店选装」搜索：和悬浮面板共用同一份别名表和「其他装备」上限（midway/itemsearch.py）
+                "search": {"aliases": itemsearch.ALIASES, "other_limit": itemsearch.OTHER_LIMIT}}
 
 
 def make_handler(app: App):

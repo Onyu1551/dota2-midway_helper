@@ -339,21 +339,113 @@ function shopTile(p, kind, owned) {
 const shopOrder = (a, b) => ((b.pick && b.pick.win_pct) || 0) - ((a.pick && a.pick.win_pct) || 0)
   || (b.price || 0) - (a.price || 0) || String(a.cn).localeCompare(String(b.cn), 'zh-CN');
 
-function renderPool(adv) {
+// ---------- 商店选装搜索：和悬浮面板同一套规则（midway/itemsearch.py）----------
+// 中文名、英文名、内部名（去掉 item_）、英文首字母缩写（Black King Bar → bkb）和常用别名（/api/catalog 的 search.aliases），
+// 比较前去掉空格和符号、不分大小写；本英雄商店池的命中排在前面，搜索词非空时再补「其他装备（不在本英雄池）」
+const SEARCH_STRIP = /[\s_'’`\-.·・,，:：;；()（）\[\]【】!！?？/\\]+/g;
+const sNorm = s => String(s ?? '').replace(SEARCH_STRIP, '').toLowerCase();
+function sAcronym(en) {
+  const w = String(en || '').replace(/['’]s\b/g, '').match(/[A-Za-z0-9]+/g) || [];
+  return w.length >= 2 ? w.map(x => x[0]).join('').toLowerCase() : '';
+}
+function sKeys(name, cn, en) {
+  const al = (((catalog && catalog.search) || {}).aliases || {})[name] || [];
+  return [...new Set([sNorm(cn), sNorm(en), sNorm(String(name).replace(/^item_/, '')), sAcronym(en), ...al.map(sNorm)]
+    .filter(Boolean))];
+}
+// 0 = 完全相同，1 = 前缀，2 = 子串，null = 对不上
+function sRank(q, keys) {
+  let best = null;
+  for (const k of keys) {
+    const r = k === q ? 0 : k.startsWith(q) ? 1 : k.includes(q) ? 2 : null;
+    if (r != null && (best == null || r < best)) best = r;
+    if (best === 0) break;
+  }
+  return best;
+}
+const OTHER_TITLE = '其他装备（不在本英雄池）';
+// groups：[{title, kind, list: [[p, owned], ...]}]（已按选取率排好）；others：池外可收藏的成品和古董
+function filterPool(groups, others, query) {
+  const q = sNorm(query);
+  if (!q) return { groups, empty: false, query: '' };
+  const limit = ((catalog && catalog.search) || {}).other_limit || 14;
+  const hit = list => list.map(([p, owned], i) => {
+    const en = p.en || (itemInfo.get(p.name) || {}).en || '';
+    return { r: sRank(q, sKeys(p.name, p.cn, en)), i, e: [p, owned] };
+  }).filter(x => x.r != null).sort((a, b) => a.r - b.r || a.i - b.i).map(x => x.e);
+  const out = groups.map(g => Object.assign({}, g, { list: hit(g.list) })).filter(g => g.list.length);
+  const seen = new Set(groups.flatMap(g => g.list.map(([p]) => p.name)));
+  const rest = hit(others.filter(([p]) => !seen.has(p.name)));
+  if (rest.length) out.push({ title: OTHER_TITLE, kind: 'other', list: rest.slice(0, limit), more: Math.max(0, rest.length - limit) });
+  return { groups: out, empty: !out.length, query: q };
+}
+
+function renderPool(adv, query = '') {
   if (!adv.hero) return '<div class="empty">识别到英雄后显示该英雄能刷出的古董和成品装备。</div>';
   if (!adv.hero.known_pool) return '<div class="empty">没有这个英雄的商店池数据。</div>';
   const seen = new Set();
   const anti = [...(adv.pool_antiques || []).map(p => [p, false]), ...(adv.pool_owned || []).map(p => [p, true])]
     .filter(([p]) => !seen.has(p.name) && seen.add(p.name));
+  const byPick = (a, b) => shopOrder(a[0], b[0]);
   const groups = [
-    ['专属古董', 'antique', anti.sort((a, b) => shopOrder(a[0], b[0]))],
-    ['常规成品', 'item', (adv.pool_items || []).map(p => [p, !!p.owned]).sort((a, b) => shopOrder(a[0], b[0]))],
-  ].filter(g => g[2].length);
-  let html = `<div class="sub dim shop-hint" title="商店池数据来自${adv.pool_source === 'game' ? '本机游戏文件' : '迷乱奇境图鉴'}">点击图标即可加入 / 取消收藏，按通关局选取率排序</div>`;
-  html += groups.map(([title, kind, list]) => `<div class="shop-group ${kind}">
-      <div class="shop-head"><span class="t">${title}</span><span class="n">${list.length} 件</span></div>
-      <div class="shop-grid">${list.map(([p, owned]) => shopTile(p, kind, owned)).join('')}</div></div>`).join('');
+    { title: '专属古董', kind: 'antique', list: anti.sort(byPick) },
+    { title: '常规成品', kind: 'item', list: (adv.pool_items || []).map(p => [p, !!p.owned]).sort(byPick) },
+  ].filter(g => g.list.length);
+  const others = (adv.pool_others || []).map(p => [p, !!p.owned]).sort(byPick);
+  const shown = filterPool(groups, others, query);
+  const hits = shown.groups.reduce((n, g) => n + g.list.length, 0);
+  let html = shown.query
+    ? `<div class="sub dim shop-hint">匹配 ${hits} 件，点击图标即可加入 / 取消收藏（Esc 清空搜索）</div>`
+    : `<div class="sub dim shop-hint" title="商店池数据来自${adv.pool_source === 'game' ? '本机游戏文件' : '迷乱奇境图鉴'}">点击图标即可加入 / 取消收藏，按通关局选取率排序</div>`;
+  if (shown.empty) return html + '<div class="empty shop-none">没有找到匹配的装备</div>';
+  html += shown.groups.map(g => `<div class="shop-group ${g.kind}">
+      <div class="shop-head"><span class="t">${g.title}</span><span class="n">${g.list.length} 件${g.more ? `，还有 ${g.more} 件，多输几个字缩小范围` : ''}</span></div>
+      <div class="shop-grid">${g.list.map(([p, owned]) => shopTile(p, g.kind === 'other' ? (p.kind === 'antique' ? 'antique' : 'item') : g.kind, owned)).join('')}</div></div>`).join('');
   return html;
+}
+
+// 「本英雄商店池」：搜索栏只挂载一次，之后每次收到新数据只重画下面的图标墙，
+// 不会覆盖正在输入的搜索框、也不会打断中文输入法（和「悬浮窗设置」滑块一样）
+let poolQuery = '', poolHero;
+function renderPoolSection(adv) {
+  const body = $('#sec-pool .body');
+  if (!body.querySelector('.pool-search')) {
+    body.innerHTML = `<div class="pool-search" hidden><span class="ps-ico" aria-hidden="true"></span>
+        <input type="text" class="ps-input" placeholder="搜索装备（中/英）…" aria-label="搜索装备（中文名、英文名）"
+          autocomplete="off" spellcheck="false" enterkeyhint="search">
+        <button type="button" class="ps-clear" title="清空（Esc）" aria-label="清空搜索" hidden>×</button></div>
+      <div class="pool-wall"></div>`;
+    const input = body.querySelector('.ps-input'), clear = body.querySelector('.ps-clear');
+    const apply = () => {
+      poolQuery = input.value;
+      clear.hidden = !input.value;
+      if (last) body.querySelector('.pool-wall').innerHTML = renderPool(last, poolQuery);
+    };
+    input.addEventListener('input', ev => { if (!ev.isComposing) apply(); });  // 输入法选词中不过滤，选好再刷新
+    input.addEventListener('compositionend', apply);
+    input.addEventListener('keydown', ev => {
+      if (ev.key !== 'Escape' || ev.isComposing) return;
+      ev.preventDefault();
+      if (input.value) { input.value = ''; apply(); } else input.blur();
+    });
+    clear.addEventListener('click', ev => {
+      ev.stopPropagation();
+      input.value = '';
+      apply();
+      input.focus();
+    });
+  }
+  const hid = adv.hero ? (adv.hero.id || adv.hero.npc) : null;
+  if (hid !== poolHero) {  // 换了英雄：搜索词清空（和悬浮面板一致）
+    poolHero = hid;
+    if (poolQuery) {
+      body.querySelector('.ps-input').value = '';
+      body.querySelector('.ps-clear').hidden = true;
+      poolQuery = '';
+    }
+  }
+  body.querySelector('.pool-search').hidden = !(adv.hero && adv.hero.known_pool);
+  body.querySelector('.pool-wall').innerHTML = renderPool(adv, poolQuery);
 }
 
 const SLOT_NAMES = { item: '装备', shard: '阿哈利姆魔晶', souvenir: '纪念品', augmentupgrader: '强化升级', augmentcleanser: '强化清除' };
@@ -600,7 +692,7 @@ function render(adv) {
   $('#sec-shop .body').innerHTML = renderShop(adv.shopping || []);
   $('#sec-aug .body').innerHTML = renderAug(adv);
   $('#sec-inv .body').innerHTML = renderInv(adv.inventory || []);
-  $('#sec-pool .body').innerHTML = renderPool(adv);
+  renderPoolSection(adv);
   $('#sec-limited .body').innerHTML = renderLimited(adv);
   $('#sec-souv .body').innerHTML = renderSouv(adv);
   $('#sec-ach .body').innerHTML = renderAch(adv);

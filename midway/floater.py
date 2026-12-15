@@ -17,7 +17,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from . import config, hotkeys, overlay, screencap, shopscan
+from . import config, hotkeys, itemsearch, overlay, screencap, shopscan
 from .itemstats import VAL_CLOSE, VAL_OPEN
 
 # 配色和详情页（web/style.css）一致：黑曜石底 + 暖香槟金 + 翡翠绿 + 秘法紫 + 冰蓝
@@ -56,6 +56,8 @@ TILE_FOOT = "#a3803c"  # 古董格子底边的古铜金细条
 TILE_HOVER = {"antique": "#f4d586", "item": "#aab8d4"}
 TILE_TAG_BG = "#05070a"  # 角标底色（星标、✓、选取率）
 TILE_PCT_FG = "#cfe0f2"
+# 图标墙顶部的搜索栏：比正文更深的输入框底色，平时冷灰细边，输入时暗金边
+SEARCH_BG = "#0a0d14"
 FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
 # 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
 WINDOW_NAME = "MidwayHelperFloat"
@@ -156,7 +158,8 @@ def shop_grid(adv: dict) -> dict | None:
 
     def tile(p: dict, kind: str, owned: bool) -> dict:
         pct = (p.get("pick") or {}).get("win_pct") or 0
-        return {"name": p["name"], "cn": p.get("cn") or p["name"], "price": p.get("price") or 0, "kind": kind,
+        return {"name": p["name"], "cn": p.get("cn") or p["name"], "en": p.get("en") or "",
+                "price": p.get("price") or 0, "kind": kind,
                 "watched": bool(p.get("watched")), "owned": owned, "pct": float(pct), "pct_text": pct_text(pct),
                 "hot": pct >= HOT_PCT}
 
@@ -174,7 +177,11 @@ def shop_grid(adv: dict) -> dict | None:
               for title, kind, tiles in (("专属古董", "antique", anti), ("常规成品", "item", items)) if tiles]
     if not groups:
         return None
-    return {"groups": groups, "watched": sum(t["watched"] for g in groups for t in g["tiles"])}
+    # 搜索时补在后面的「其他装备」：不在本英雄商店池、但全模式能收藏的成品和古董（advisor 的 pool_others）
+    others = sorted((tile(p, "antique" if p.get("kind") == "antique" else "item", bool(p.get("owned")))
+                     for p in adv.get("pool_others") or [] if p["name"] not in seen), key=order)
+    watched = sum(t["watched"] for g in groups for t in g["tiles"]) + sum(t["watched"] for t in others)
+    return {"groups": groups, "watched": watched, "others": others}
 
 
 def grid_columns(avail: int, tile_w: int, gap: int) -> int:
@@ -722,6 +729,18 @@ class Floater:
         self.grid_cv: tk.Canvas | None = None
         self._grid_tiles: list[dict] = []
         self._grid_hover: int | None = None
+        # 图标墙顶部的搜索栏：grid_box（搜索栏 + 图标画布）嵌在文字区里，刷新面板时原地保留，不重建输入框，
+        # 输入中文时不会打断输入法选词、也不丢光标。_search_active：玩家点了搜索框、面板临时允许获得键盘焦点
+        self.grid_box: tk.Frame | None = None
+        self.search_entry: tk.Entry | None = None
+        self._search_var = tk.StringVar(master=self.root, value="")
+        self._search_var.trace_add("write", self._on_search_write)
+        self._search_job = None
+        self._search_active = False
+        self._search_since = 0.0
+        self._search_prev_fg = None
+        self._grid_shown: dict | None = None
+        self._search_scale = None
         self._init_fonts()
         self._build_icon()
         self._build_panel()
@@ -904,6 +923,7 @@ class Floater:
             t.tag_configure(tag, spacing1=px(9), spacing3=px(1))
         t.tag_configure("grid_head", spacing1=px(5), spacing3=px(3))
         self._layout_adjust()
+        self._layout_search()
 
     def _make_btn(self, parent, text: str, cmd) -> tk.Label:
         """黑曜石底的小按钮：悬停时亮字 + 金边；处于按下状态（在 _btn_on 里）时暗金边框 + 亮金字。"""
@@ -1225,18 +1245,36 @@ class Floater:
         t = self.txt
         top = t.yview()[0]  # 刷新内容（比如点图标收藏）后滚动位置不跳回顶部
         t.configure(state="normal")
-        t.delete("1.0", "end")  # 嵌在文字区里的图标墙画布会跟着销毁
-        self.grid_cv, self._grid_tiles, self._grid_hover = None, [], None
+        grid = v.get("grid")
+        opened = bool(grid) and self.grid_open()
+        # 图标墙展开着、搜索栏已经嵌在文字区里：只删它前后的文字再重新写，搜索栏和画布原地保留
+        # （删掉嵌入的控件 Tk 会把它销毁，重建输入框会打断正在进行的中文输入、丢掉光标）
+        keep = opened and self._grid_box_alive() and str(self.grid_box) in t.window_names()
+        if keep:
+            idx = t.index(self.grid_box)
+            t.delete(f"{idx} +1c", "end")
+            t.delete("1.0", idx)
+            t.mark_set("grid_ins", "1.0")
+            t.mark_gravity("grid_ins", "right")  # 在这个标记处插入的文字都排在搜索栏前面
+            pos = "grid_ins"
+        else:
+            if self._search_active:
+                self._search_deactivate()
+            t.delete("1.0", "end")  # 嵌在文字区里的搜索栏和图标画布会跟着销毁
+            self._drop_grid_box()
+            pos = "end"
         blocks: list = list(v["lines"])
-        if v.get("grid"):  # 图标墙放在顶部提示行（穿透、连接提示）下面、正文上面
+        if grid:  # 图标墙放在顶部提示行（穿透、连接提示）下面、正文上面
             n_notes = 0
             while n_notes < len(blocks) and blocks[n_notes] and blocks[n_notes][0][1] == "note":
                 n_notes += 1
             blocks.insert(n_notes, None)
         for i, line in enumerate(blocks):
+            last = i == len(blocks) - 1
             if line is None:
-                self._insert_grid(t, v["grid"])
-                if i < len(blocks) - 1:
+                self._insert_grid(t, grid, pos, opened, keep)
+                pos = "end"
+                if not last:
                     t.insert("end", "\n")
                 continue
             first = line[0][1] if line else ""
@@ -1248,13 +1286,13 @@ class Floater:
                 if item and tag == "name":
                     img = self._image(item, ITEM_ICON_H)
                     if img is not None:
-                        idx = t.index("end-1c")
-                        t.image_create("end", image=img, padx=self.px(2), align="center")
+                        idx = t.index("end-1c" if pos == "end" else pos)
+                        t.image_create(pos, image=img, padx=self.px(2), align="center")
                         for tg in tags[1:]:
                             t.tag_add(tg, idx)
-                t.insert("end", text, tags)
-            if i < len(blocks) - 1:
-                t.insert("end", "\n", extra)
+                t.insert(pos, text, tags)
+            if not last:
+                t.insert(pos, "\n", extra)
         t.configure(state="disabled")
         self._fit_panel()
         if top > 0:
@@ -1274,6 +1312,8 @@ class Floater:
         """点折叠头：展开 / 收起图标墙。本英雄期间记住这个选择，换英雄后重新按开局规则来。"""
         self._grid_user = (not self.grid_open()) if on is None else bool(on)
         self._hide_tip()
+        if not self._grid_user:
+            self._search_deactivate()
         if self.panel_open and self._visible():
             self._render_panel()
 
@@ -1281,51 +1321,240 @@ class Floater:
         """图标墙画布宽度：面板宽 − 两层边框 − 文字区左右内边距，再留 1 像素免得被文字区折到下一行。"""
         return max(self.px(60), self._panel_w_px() - 4 - 2 * int(str(self.txt.cget("padx"))) - 1)
 
-    def _insert_grid(self, t: tk.Text, g: dict):
-        opened = self.grid_open()
+    def _insert_grid(self, t: tk.Text, g: dict, pos: str, opened: bool, keep: bool):
         head = ("▾ 商店选装（点图标加 / 取消收藏，按通关局选取率排序）" if opened
                 else "▸ 商店选装（点图标加收藏）")
-        t.insert("end", head, ("grid_head", "grid_toggle"))
+        t.insert(pos, head, ("grid_head", "grid_toggle"))
         if g.get("watched"):
-            t.insert("end", f"  ★ 已收藏 {g['watched']}", ("gold", "grid_toggle"))
-        if opened:
-            t.insert("end", "\n")
-            self.grid_cv = self._build_grid(g)
-            t.window_create("end", window=self.grid_cv, align="top")
+            t.insert(pos, f"  ★ 已收藏 {g['watched']}", ("gold", "grid_toggle"))
+        if not opened:
+            return
+        t.insert(pos, "\n")
+        if keep:  # 搜索栏原地保留，只重画下面的图标（大小变了才重新排搜索栏）
+            if self._search_scale != self.scale:
+                self._layout_search()
+            self._draw_grid(g)
+            return
+        self._make_grid_box()
+        self._draw_grid(g)
+        t.window_create("end", window=self.grid_box, align="top")
 
-    def _build_grid(self, g: dict) -> tk.Canvas:
-        """画图标墙：组标题 + 一格一格的图标瓦片（Dota 2 商店的 88×64 图标等比缩小），尺寸全部随悬浮窗大小缩放。"""
+    def _grid_box_alive(self) -> bool:
+        b = self.grid_box
+        try:
+            return b is not None and bool(b.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _drop_grid_box(self):
+        if self._grid_box_alive():
+            self.grid_box.destroy()
+        self.grid_box = self.grid_cv = self.search_entry = None
+        self._grid_tiles, self._grid_hover, self._grid_shown = [], None, None
+
+    def _make_grid_box(self):
+        """图标墙的容器：顶部一行黑曜石搜索栏（放大镜 + 输入框 + 占位提示 + 有字时的 ×），下面是图标画布。
+        平时点图标、按钮、拖面板都不会让搜索框获得焦点；只有点在搜索栏上才临时允许面板获得键盘焦点。"""
+        t, bg = self.txt, SEARCH_BG
+        box = self.grid_box = tk.Frame(t, bg=C["bg"], bd=0, highlightthickness=0)
+        bar = self._search_bar = tk.Frame(box, bg=bg, cursor="xterm", highlightthickness=1,
+                                          highlightbackground=C["line"], highlightcolor=C["line"])
+        bar.pack(fill="x", anchor="w")
+        mag = self._search_mag = tk.Canvas(bar, bg=bg, highlightthickness=0, bd=0, width=10, height=10,
+                                           cursor="xterm", takefocus=0)
+        mag.pack(side="left")
+        ent = self.search_entry = tk.Entry(
+            bar, textvariable=self._search_var, font=self.f_body, bg=bg, fg=C["text"], relief="flat", bd=0,
+            highlightthickness=0, insertbackground=C["note_fg"], selectbackground=C["btn_on_line"],
+            selectforeground="#ffffff", takefocus=0, width=8)
+        ent.pack(side="left", fill="x", expand=True)
+        clear = self._search_clear = tk.Label(bar, text="×", font=self.f_bold, fg=C["dim"], bg=bg, cursor="hand2")
+        ph = self._search_ph = tk.Label(bar, text=itemsearch.PLACEHOLDER, font=self.f_body, fg=C["hint"], bg=bg,
+                                        cursor="xterm", anchor="w", bd=0, padx=0, pady=0)
+        cv = self.grid_cv = tk.Canvas(box, width=self._grid_avail(), height=10, bg=C["bg"], highlightthickness=0,
+                                      bd=0, cursor="hand2", takefocus=0)
+        cv.pack(anchor="w")
+        ent.bind("<ButtonPress-1>", self._search_activate)  # 不拦截：输入框自己的绑定接着摆光标
+        for w in (bar, mag, ph):
+            w.bind("<ButtonPress-1>", lambda e: (self._search_activate(), "break")[1])
+        ent.bind("<Escape>", self._search_escape)
+        ent.bind("<FocusOut>", lambda e: self.root.after(40, self._check_search_focus), add="+")
+        clear.bind("<ButtonRelease-1>", lambda e: (self.clear_search(), "break")[1])
+        clear.bind("<Enter>", lambda e: clear.configure(fg=C["note_fg"]))
+        clear.bind("<Leave>", lambda e: clear.configure(fg=C["dim"]))
+        for w in (bar, mag, ent, clear, ph):
+            w.bind("<MouseWheel>", self._grid_wheel)
+            w.bind("<Control-MouseWheel>", self._wheel_scale)
+        cv.bind("<Motion>", self._grid_motion)
+        cv.bind("<Leave>", self._grid_leave)
+        cv.bind("<ButtonRelease-1>", self._grid_click)
+        cv.bind("<MouseWheel>", self._grid_wheel)
+        cv.bind("<Control-MouseWheel>", self._wheel_scale)
+        self._layout_search()
+
+    def _layout_search(self):
+        """搜索栏的高度、留白、放大镜和光标粗细随悬浮窗大小等比缩放（字体是共用的命名字体，自动跟着变）。"""
+        if not self._grid_box_alive():
+            return
+        self._search_scale = self.scale
+        px = self.px
+        lh = self.f_body.metrics("linespace")
+        s = max(8, int(round(lh * 0.78)))
+        mag = self._search_mag
+        mag.configure(width=px(9) + s + px(6), height=s + 2)
+        self._search_bar.pack_configure(pady=(px(2), px(7)))
+        self.search_entry.pack_configure(ipady=px(3), padx=(0, px(4)))
+        self.search_entry.configure(insertwidth=max(1, px(1.5)))
+        self._search_clear.configure(padx=px(7), pady=0)
+        self._search_sync_ui()
+
+    def _draw_mag(self):
+        mag = self._search_mag
+        s = int(mag.cget("height")) - 2
+        x0, y0, d = self.px(9), 1, s * 0.68
+        color = C["note_fg"] if self._search_active else C["dim"]
+        w = max(1.5, self.px(1.6))
+        mag.delete("all")
+        mag.create_oval(x0, y0, x0 + d, y0 + d, outline=color, width=w)
+        mag.create_line(x0 + d * 0.86, y0 + d * 0.86, x0 + s * 0.98, y0 + s * 0.98, fill=color, width=w + 0.5,
+                        capstyle="round")
+
+    def _search_sync_ui(self):
+        """占位提示（没字、没在输入时显示）、× 按钮（有字时显示）、边框颜色（输入时暗金）跟当前状态对上。"""
+        if not self._grid_box_alive():
+            return
+        q = self._search_var.get()
+        if q or self._search_active:
+            self._search_ph.place_forget()
+        else:
+            self._search_ph.place(in_=self.search_entry, x=0, rely=0.5, anchor="w")
+        if q:
+            if not self._search_clear.winfo_manager():
+                self._search_clear.pack(side="right", before=self.search_entry)
+        elif self._search_clear.winfo_manager():
+            self._search_clear.pack_forget()
+        line = C["btn_on_line"] if self._search_active else C["line"]
+        self._search_bar.configure(highlightbackground=line, highlightcolor=line)
+        self._draw_mag()
+
+    def search_query(self) -> str:
+        return self._search_var.get()
+
+    def set_search(self, text: str):
+        """改搜索词（测试和清空按钮用）；图标网格随后按新词重画。"""
+        self._search_var.set(text)
+
+    def clear_search(self):
+        self._search_var.set("")
+        if self._search_active and self.search_entry is not None:
+            self.search_entry.focus_set()
+
+    def _on_search_write(self, *_):
+        """每次按键（输入法选好词以后）都触发：合并到空闲时刷新一次，只重画图标画布，不碰输入框。"""
+        if self._search_job is None:
+            self._search_job = self.root.after_idle(self._apply_search)
+
+    def _apply_search(self):
+        self._search_job = None
+        self._search_sync_ui()
+        v = self._view
+        if self.grid_cv is None or not v or not v.get("grid"):
+            return
+        self._hide_tip()
+        self._draw_grid(v["grid"])
+        if self.panel_open and self._visible():
+            self._fit_panel()
+
+    def _search_activate(self, _e=None):
+        """点了搜索栏：临时去掉面板的 WS_EX_NOACTIVATE，激活面板并把键盘焦点给输入框，能正常打英文和中文。"""
+        ent = self.search_entry
+        if ent is None or self._click_through:
+            return
+        if not self._search_active:
+            self._search_active = True
+            self._search_since = time.time()
+            fg = overlay.foreground_window()
+            self._search_prev_fg = fg if fg != self.panel_hwnd else None
+            overlay.allow_focus(self.panel_hwnd, True, self.opacity)
+        try:
+            ent.focus_force()
+        except tk.TclError:
+            pass
+        self._search_sync_ui()
+
+    def _search_deactivate(self, clear: bool = False, give_back: bool = False):
+        """退出输入：马上恢复 WS_EX_NOACTIVATE（之后点图标、按钮又不会抢游戏焦点）。
+        give_back：把前台还给点搜索框之前的窗口（通常是 Dota 2），按 Esc 时用。"""
+        if clear and self._search_var.get():
+            self._search_var.set("")
+        if not self._search_active:
+            return
+        self._search_active = False
+        prev, self._search_prev_fg = self._search_prev_fg, None
+        overlay.allow_focus(self.panel_hwnd, False, self.opacity)
+        try:
+            if self.search_entry is not None and self.root.focus_get() is self.search_entry:
+                self.panel.focus_set()
+        except (KeyError, tk.TclError):
+            pass
+        self._search_sync_ui()
+        if give_back and prev:
+            overlay.activate(prev)
+
+    def _search_escape(self, _e=None):
+        self._search_deactivate(clear=True, give_back=True)
+        return "break"
+
+    def _check_search_focus(self):
+        """输入框失去焦点（点回游戏、切到别的窗口）：退出输入状态。"""
+        if not self._search_active:
+            return
+        try:
+            f = self.root.focus_get()
+        except (KeyError, tk.TclError):
+            f = None
+        if f is None or f is not self.search_entry:
+            self._search_deactivate()
+
+    def _draw_grid(self, g: dict):
+        """按搜索词过滤后画图标墙：组标题 + 一格一格的图标瓦片（Dota 2 商店的 88×64 图标等比缩小），
+        尺寸全部随悬浮窗大小缩放。没有匹配时画一行柔和的提示。"""
+        cv = self.grid_cv
         px = self.px
         tw, th, gap = px(TILE_W), px(TILE_H), max(2, px(TILE_GAP))
         avail = self._grid_avail()
         cols = grid_columns(avail, tw, gap)
         x0 = (avail - (cols * tw + (cols - 1) * gap)) // 2
-        cv = tk.Canvas(self.txt, width=avail, height=10, bg=C["bg"], highlightthickness=0, bd=0,
-                       cursor="hand2", takefocus=0)
+        shown = self._grid_shown = itemsearch.filter_grid(g, self._search_var.get(), self._en_of)
+        cv.delete("all")
         tiles: list[dict] = []
+        self._grid_hover = None
         y = 0
-        for gi, grp in enumerate(g["groups"]):
+        if shown["empty"]:
+            hh = px(GRID_HEAD_H) + px(10)
+            cv.create_text(avail / 2, hh / 2, text=itemsearch.EMPTY_TEXT, fill=C["hint"], font=self.f_body)
+            y = hh
+        groups = shown["groups"]
+        for gi, grp in enumerate(groups):
             hh = px(GRID_HEAD_H)
-            color = C["gold"] if grp["kind"] == "antique" else C["info"]
+            color = {"antique": C["gold"], "item": C["info"]}.get(grp["kind"], C["dim"])
             tid = cv.create_text(x0, y + hh / 2, text=grp["title"], anchor="w", fill=color, font=self.f_bold)
             bx = cv.bbox(tid)[2] if cv.bbox(tid) else x0
-            cv.create_text(bx + px(6), y + hh / 2, text=f"{len(grp['tiles'])} 件", anchor="w", fill=C["hint"],
-                           font=self.f_tile)
+            n = f"{len(grp['tiles'])} 件" + (f"，还有 {grp['more']} 件，多输几个字缩小范围" if grp.get("more") else "")
+            cv.create_text(bx + px(6), y + hh / 2, text=n, anchor="w", fill=C["hint"], font=self.f_tile)
             y += hh
             for i, tl in enumerate(grp["tiles"]):
                 r, c = divmod(i, cols)
                 X, Y = x0 + c * (tw + gap), y + r * (th + gap)
                 tiles.append(self._draw_tile(cv, tl, X, Y, tw, th))
             rows = -(-len(grp["tiles"]) // cols)
-            y += rows * (th + gap) - gap + (px(8) if gi < len(g["groups"]) - 1 else px(3))
-        cv.configure(height=y)
+            y += rows * (th + gap) - gap + (px(8) if gi < len(groups) - 1 else px(3))
+        cv.configure(width=avail, height=max(1, y))
         self._grid_tiles = tiles
-        cv.bind("<Motion>", self._grid_motion)
-        cv.bind("<Leave>", self._grid_leave)
-        cv.bind("<ButtonRelease-1>", self._grid_click)
-        cv.bind("<MouseWheel>", self._grid_wheel)
-        cv.bind("<Control-MouseWheel>", self._wheel_scale)
-        return cv
+
+    def _en_of(self, name: str) -> str:
+        items = getattr(getattr(self.app, "cat", None), "items", None) or {}
+        return (items.get(name) or {}).get("en") or ""
 
     def _draw_tile(self, cv: tk.Canvas, tl: dict, X: int, Y: int, tw: int, th: int) -> dict:
         """一个格子：图标 + 状态边框（收藏 2px 暖金 / 拥有 翡翠绿 / 古董古铜金细边 / 成品冷灰细边）
@@ -1649,6 +1878,7 @@ class Floater:
     # ---------------------------------------------------------------- 交互
     def toggle(self):
         if self.panel_open:
+            self._search_deactivate()  # 收起面板：马上恢复不抢焦点
             self._hide_tip()
             self.panel.withdraw()
             self.panel_open = False
@@ -1686,6 +1916,7 @@ class Floater:
                 self._show_panel()
                 self._render_panel()
         else:
+            self._search_deactivate()
             self._hide_tip()
             self.panel.withdraw()
             self.root.withdraw()
@@ -1696,6 +1927,7 @@ class Floater:
             return
         self._click_through = on
         if on:
+            self._search_deactivate()
             self._hide_tip()
         overlay.set_click_through(self.panel_hwnd, on, self.opacity)  # 开关穿透都保持当前不透明度
         if save:
@@ -1797,9 +2029,10 @@ class Floater:
     def refresh(self, force: bool = False):
         adv = self.app.advice()
         self._hero_npc = (adv.get("hero") or {}).get("npc")
-        if self._hero_npc != self._grid_hero:  # 换了英雄：图标墙重新按开局规则自动展开 / 收起
+        if self._hero_npc != self._grid_hero:  # 换了英雄：图标墙重新按开局规则自动展开 / 收起，搜索词清空
             self._grid_hero = self._hero_npc
             self._grid_user = None
+            self._search_deactivate(clear=True)
         if self.shop is not None:
             self.shop.update(adv)
             if self._marks_state and self._marks_state[1]:
@@ -1927,6 +2160,9 @@ class Floater:
             if self.shop is not None:
                 self._sync_marks(f, now)
             self._follow_dota(now)
+            if self._search_active and overlay.IS_WIN and now - self._search_since > 1.0 \
+                    and overlay.foreground_window() != self.panel_hwnd:
+                self._search_deactivate()  # 漏掉了失焦事件（比如 Alt+Tab 回游戏）：兜底恢复不抢焦点
             v = self.app.version
             if v != self._seen or now - self._last_refresh >= 2:
                 self._seen, self._last_refresh = v, now
