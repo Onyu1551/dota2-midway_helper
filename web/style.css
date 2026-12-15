@@ -230,6 +230,10 @@ label.opt input { margin: 2px 0 0; flex: none; }
 .fs-a { flex: none; color: var(--dim); font-weight: 700; line-height: 1; user-select: none; }
 .fs-a.s { font-size: 11px; }
 .fs-a.l { font-size: 17px; }
+/* 不透明度滑块两端：淡金圆点 → 实心金圆点 */
+.fs-o { flex: none; width: 12px; height: 12px; border-radius: 50%; background: var(--gold); border: 1px solid #05070a; }
+.fs-o.lo { opacity: .35; }
+.fs-o.hi { width: 14px; height: 14px; box-shadow: 0 0 6px rgba(231, 189, 95, .35); }
 .fs-row input[type="range"] { --p: 28.57%; flex: 1; min-width: 0; height: 20px; margin: 0; padding: 0; border: none;
   background: transparent; -webkit-appearance: none; appearance: none; cursor: pointer; box-shadow: none; }
 .fs-row input[type="range"]:focus { box-shadow: none; }

@@ -173,16 +173,16 @@ class ScaleMetricsTest(unittest.TestCase):
 
     def test_default_base_sizes(self):
         m = floater.metrics(1.0, 1.0)
-        self.assertEqual((m["icon"], m["panel_w"], m["tip_w"], m["item_icon"], m["tip_icon"]), (56, 440, 360, 22, 44))
+        self.assertEqual((m["icon"], m["panel_w"], m["tip_w"], m["item_icon"], m["tip_icon"]), (56, 490, 360, 22, 44))
         # 11 磅正文、12 磅标题：100% 系统缩放下 15、16 像素
         self.assertEqual((m["fonts"]["body"], m["fonts"]["head"]), (-15, -16))
         self.assertEqual(floater.MAX_PANEL_RATIO, 0.78)
 
     def test_user_scales(self):
         cases = {  # 悬浮窗大小: (圆标, 面板宽, 卡片宽, 物品图标, 卡片图标, 正文像素, 标题像素)
-            0.8: (45, 352, 288, 18, 35, 12, 13),
-            1.0: (56, 440, 360, 22, 44, 15, 16),
-            1.35: (76, 594, 486, 30, 59, 20, 22),
+            0.8: (45, 392, 288, 18, 35, 12, 13),
+            1.0: (56, 490, 360, 22, 44, 15, 16),
+            1.35: (76, 662, 486, 30, 59, 20, 22),
         }
         for s, want in cases.items():
             m = floater.metrics(1.0, s)
@@ -194,9 +194,9 @@ class ScaleMetricsTest(unittest.TestCase):
         # 4K 150%：Tk 把 11 磅换算成 22 像素，负数像素字号给出同样的大小，框也正好是 1.5 倍
         m = floater.metrics(1.5, 1.0)
         self.assertEqual((m["fonts"]["body"], m["fonts"]["head"]), (-22, -24))
-        self.assertEqual((m["icon"], m["panel_w"], m["tip_w"], m["item_icon"]), (84, 660, 540, 33))
+        self.assertEqual((m["icon"], m["panel_w"], m["tip_w"], m["item_icon"]), (84, 735, 540, 33))
         m = floater.metrics(1.5, 1.35)
-        self.assertEqual((m["icon"], m["panel_w"], m["fonts"]["body"]), (113, 891, -30))
+        self.assertEqual((m["icon"], m["panel_w"], m["fonts"]["body"]), (113, 992, -30))
 
     def test_proportional_everywhere(self):
         base = floater.metrics(1.0, 1.0)
@@ -210,7 +210,7 @@ class ScaleMetricsTest(unittest.TestCase):
                     self.assertLessEqual(abs(-m["fonts"][key] - pt * 4 / 3 * k), 0.5 + 1e-9, (dpi, s, key))
                 # 字和面板宽的比例不随倍率漂移（取整误差以内）
                 ratio = -m["fonts"]["body"] / m["panel_w"]
-                self.assertAlmostEqual(ratio, 15 / 440, delta=0.0035)
+                self.assertAlmostEqual(ratio, 15 / 490, delta=0.0035)
 
     def test_rescaled_position_keeps_center_and_clamps(self):
         area = (0, 0, 1920, 1040)
@@ -341,6 +341,249 @@ class ScaleHotUpdateTest(unittest.TestCase):
         n = len(app.settings_calls)
         fl._wheel_scale(mock.Mock(delta=-120))  # 到底了：不再保存
         self.assertEqual(len(app.settings_calls), n)
+
+
+class AdjustPanelTest(unittest.TestCase):
+    """面板「调整」按钮和内置调节区：按钮顺序、展开 / 收起、滑块和 −/+/重置实时调节、透明度在真实窗口上生效。"""
+
+    def make(self, scale=1.0, opacity=None):
+        import tkinter as tk
+        app = _FakeApp(scale)
+        if opacity is not None:
+            app.cfg["floater"]["float_opacity"] = opacity
+        try:
+            fl = floater.Floater(app, open_details=lambda: None, cfg=app.cfg, use_hotkeys=False, log=lambda *a: None)
+        except tk.TclError as e:
+            self.skipTest(f"没有可用的 Tk 显示：{e}")
+        self.addCleanup(fl.root.destroy)
+        fl.refresh(force=True)
+        fl.toggle()
+        fl.root.update()
+        return app, fl
+
+    def test_head_buttons_order_and_fit(self):
+        app, fl = self.make()
+        fl._view["header"] = "天穹守望者 Lv30"  # 最长的英雄名之一
+        fl._view["gold_text"] = "99,999 金"
+        fl._render_panel()
+        for s in (0.8, 0.85, 1.0, 1.15, 1.35, 1.5):
+            fl.set_scale(s)
+            fl.root.update()
+            btns = sorted(fl._head_btns, key=lambda b: b.winfo_rootx())
+            self.assertEqual([b.cget("text") for b in btns], ["穿透", "详情", "调整", "收起", "退出"], s)
+            self.assertIs(btns[2], fl.b_adjust)
+            # 五个按钮完整排在一行：同一高度，互不重叠，都在面板里面
+            inner_right = fl.panel.winfo_rootx() + fl.panel.winfo_width() - 2
+            self.assertEqual(len({b.winfo_rooty() for b in btns}), 1, s)
+            for a, b in zip(btns, btns[1:]):
+                self.assertLessEqual(a.winfo_rootx() + a.winfo_width(), b.winfo_rootx(), s)
+            for b in btns:
+                self.assertEqual(b.winfo_width(), b.winfo_reqwidth(), (s, b.cget("text")))
+                self.assertLessEqual(b.winfo_rootx() + b.winfo_width(), inner_right, (s, b.cget("text")))
+            # 最长的英雄名 + 金钱也不被挤
+            self.assertLessEqual(fl.head_bar.winfo_reqwidth(), fl.panel.winfo_width() - 4, s)
+            self.assertEqual(fl.l_hero.winfo_width(), fl.l_hero.winfo_reqwidth(), s)
+
+    def test_toggle_adjust_expands_and_highlights(self):
+        app, fl = self.make()
+        self.assertFalse(fl.adjust_open)
+        self.assertFalse(fl.adj.winfo_ismapped())
+        h0 = fl._panel_h
+        normal_fg = fl.b_adjust.cget("fg")
+        fl.b_adjust.event_generate("<ButtonRelease-1>")  # 点「调整」
+        fl.root.update()
+        self.assertTrue(fl.adjust_open)
+        self.assertTrue(fl.adj.winfo_ismapped())
+        self.assertGreater(fl._panel_h, h0)  # 面板高度立刻加上调节区
+        self.assertEqual(fl.panel.winfo_height(), fl._panel_h)
+        self.assertEqual(fl.b_adjust.cget("fg"), floater.C["note_fg"])  # 亮金字
+        self.assertEqual(fl.b_adjust.cget("highlightbackground"), floater.C["btn_on_line"])  # 暗金边框
+        fl.b_adjust.event_generate("<Leave>")  # 鼠标移开也保持高亮
+        self.assertEqual(fl.b_adjust.cget("fg"), floater.C["note_fg"])
+        # 调节区在标题栏分隔线下面、正文上面
+        self.assertLess(fl.head_bar.winfo_rooty(), fl.adj.winfo_rooty())
+        self.assertLess(fl.adj.winfo_rooty(), fl.txt.winfo_rooty())
+        self.assertEqual([r["val"].cget("text") for r in fl._adj.values()], ["100%", "100%"])
+        _, top, _, bottom = fl._area()
+        self.assertLessEqual(fl.panel.winfo_rooty() + fl._panel_h, bottom)
+        self.assertGreaterEqual(fl.panel.winfo_rooty(), top)
+        fl.toggle_adjust()
+        fl.root.update()
+        self.assertFalse(fl.adjust_open)
+        self.assertFalse(fl.adj.winfo_ismapped())
+        self.assertEqual(fl._panel_h, h0)
+        self.assertEqual(fl.b_adjust.cget("fg"), normal_fg)
+
+    def test_adjust_area_scales_with_float_scale(self):
+        app, fl = self.make()
+        fl.toggle_adjust(True)
+        fl.root.update()
+        w1, h1 = fl.adj_body.winfo_reqwidth(), fl.adj_body.winfo_reqheight()
+        r1 = int(fl._adj["scale"]["slider"].cv.cget("height"))
+        fl.set_scale(1.5)
+        fl.root.update()
+        self.assertTrue(fl.adj.winfo_ismapped())
+        self.assertAlmostEqual(fl.adj_body.winfo_reqheight() / h1, 1.5, delta=0.12)
+        self.assertAlmostEqual(fl.adj_body.winfo_reqwidth() / w1, 1.5, delta=0.12)
+        self.assertEqual(int(fl._adj["scale"]["slider"].cv.cget("height")), fl.px(20))
+        self.assertGreater(int(fl._adj["scale"]["slider"].cv.cget("height")), r1)
+        self.assertEqual(fl._adj["scale"]["val"].cget("text"), "150%")
+        self.assertLessEqual(fl.adj_body.winfo_reqwidth(), fl.panel.winfo_width())
+
+    def test_buttons_and_reset_adjust_live(self):
+        app, fl = self.make()
+        fl.toggle_adjust(True)
+        fl.root.update()
+        row = fl._adj["opacity"]
+        row["minus"].event_generate("<ButtonRelease-1>")
+        self.assertEqual(fl.opacity, 0.95)
+        self.assertEqual(app.settings_calls[-1], {"float_opacity": 0.95})
+        self.assertEqual(app.cfg["floater"]["float_opacity"], 0.95)
+        self.assertEqual(row["val"].cget("text"), "95%")
+        for _ in range(20):
+            row["minus"].event_generate("<ButtonRelease-1>")
+        self.assertEqual(fl.opacity, config.FLOAT_OPACITY_MIN)
+        row["plus"].event_generate("<ButtonRelease-1>")
+        self.assertEqual(fl.opacity, 0.45)
+        row["reset"].event_generate("<ButtonRelease-1>")
+        self.assertEqual(fl.opacity, 1.0)
+        n = len(app.settings_calls)
+        row["plus"].event_generate("<ButtonRelease-1>")  # 已经 100%：不再保存
+        self.assertEqual(len(app.settings_calls), n)
+        size = fl._adj["scale"]
+        size["plus"].event_generate("<ButtonRelease-1>")
+        self.assertEqual(fl.user_scale, 1.05)
+        self.assertEqual(app.settings_calls[-1], {"float_scale": 1.05})
+        self.assertEqual(int(fl.cv.cget("width")), floater.metrics(fl.dpi_scale, 1.05)["icon"])  # 热缩放
+        size["reset"].event_generate("<ButtonRelease-1>")
+        self.assertEqual(fl.user_scale, 1.0)
+
+    def test_slider_click_and_drag_without_moving_panel(self):
+        app, fl = self.make()
+        fl.toggle_adjust(True)
+        fl.root.update()
+        sl = fl._adj["opacity"]["slider"]
+        cv = sl.cv
+        x0, x1 = sl._span(cv.winfo_width())
+        pos, ppos = fl._pos, (fl.panel.winfo_rootx(), fl.panel.winfo_rooty())
+        ry = cv.winfo_rooty() + 3
+        # 点轨道最左端：跳到 40%；拖到中间：70%；拖过头：100%
+        cv.event_generate("<ButtonPress-1>", x=int(x0), y=3, rootx=cv.winfo_rootx() + int(x0), rooty=ry)
+        self.assertEqual(fl.opacity, 0.4)
+        mid = cv.winfo_rootx() + (x0 + x1) / 2
+        cv.event_generate("<B1-Motion>", x=int((x0 + x1) / 2), y=3, rootx=int(round(mid)), rooty=ry)
+        self.assertEqual(fl.opacity, 0.7)
+        self.assertEqual(fl._adj["opacity"]["val"].cget("text"), "70%")
+        cv.event_generate("<B1-Motion>", x=cv.winfo_width() + 50, y=3, rootx=cv.winfo_rootx() + cv.winfo_width() + 50,
+                          rooty=ry)
+        cv.event_generate("<ButtonRelease-1>", x=cv.winfo_width() + 50, y=3,
+                          rootx=cv.winfo_rootx() + cv.winfo_width() + 50, rooty=ry)
+        self.assertEqual(fl.opacity, 1.0)
+        self.assertEqual(app.cfg["floater"]["float_opacity"], 1.0)
+        fl.root.update()
+        self.assertIsNone(fl._drag)  # 拖滑块不会开始拖面板
+        self.assertEqual(fl._pos, pos)
+        self.assertEqual((fl.panel.winfo_rootx(), fl.panel.winfo_rooty()), ppos)
+        # 大小滑块：按按下那一刻的位置换算，面板跟着变宽也不乱跳
+        ss = fl._adj["scale"]["slider"]
+        w = ss.cv.winfo_width()
+        sx0, sx1 = ss._span(w)
+        rx = ss.cv.winfo_rootx()
+        ss.cv.event_generate("<ButtonPress-1>", x=int(sx1), y=3, rootx=rx + int(sx1), rooty=ry)
+        self.assertEqual(fl.user_scale, 1.5)
+        target = rx + sx0 + (sx1 - sx0) * (1.2 - 0.8) / 0.7
+        ss.cv.event_generate("<B1-Motion>", x=0, y=3, rootx=int(round(target)), rooty=ry)
+        self.assertEqual(fl.user_scale, 1.2)
+        ss.cv.event_generate("<ButtonRelease-1>", x=0, y=3, rootx=int(round(target)), rooty=ry)
+        self.assertEqual(fl.user_scale, 1.2)
+        self.assertEqual(app.cfg["floater"]["float_scale"], 1.2)
+        self.assertIsNone(fl._drag)
+
+    def test_slider_value_mapping(self):
+        sl = floater.GoldSlider.__new__(floater.GoldSlider)
+        sl.lo, sl.hi, sl.step, sl.r = 0.4, 1.0, 0.05, 6
+        x0, x1 = sl._span(207)
+        self.assertEqual(sl.value_at(x0 - 30, 207), 0.4)
+        self.assertEqual(sl.value_at(x1 + 30, 207), 1.0)
+        self.assertEqual(sl.value_at((x0 + x1) / 2, 207), 0.7)
+        self.assertEqual(sl.snap(0.62), 0.6)
+        self.assertEqual(sl.snap(0.63), 0.65)
+
+    def test_opacity_follows_config_and_starts_saved(self):
+        app, fl = self.make(opacity=0.6)
+        self.assertEqual(fl.opacity, 0.6)
+        app.cfg["floater"] = dict(app.cfg["floater"], float_opacity=0.85)  # 详情页拖了滑块
+        with mock.patch.object(fl, "_sync_marks"), mock.patch.object(fl.root, "after"):
+            fl._tick()
+        self.assertEqual(fl.opacity, 0.85)
+        self.assertEqual(fl._adj["opacity"]["val"].cget("text"), "85%")
+        self.assertFalse(fl.set_opacity(0.85))
+        self.assertFalse(fl.set_opacity("bad"))
+        self.assertTrue(fl.set_opacity(0.1))  # 超出范围按边界
+        self.assertEqual(fl.opacity, config.FLOAT_OPACITY_MIN)
+
+    @unittest.skipUnless(floater.overlay.IS_WIN, "只在 Windows 上有分层窗口")
+    def test_windows_layered_alpha_icon_colorkey_and_click_through(self):
+        import ctypes
+        from ctypes import wintypes
+        get = ctypes.windll.user32.GetLayeredWindowAttributes
+        get.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.COLORREF), ctypes.POINTER(ctypes.c_ubyte),
+                        ctypes.POINTER(wintypes.DWORD)]
+
+        def attrs(hwnd):
+            k, a, f = wintypes.COLORREF(), ctypes.c_ubyte(), wintypes.DWORD()
+            self.assertTrue(get(hwnd, ctypes.byref(k), ctypes.byref(a), ctypes.byref(f)))
+            return k.value, a.value, f.value
+
+        ov = floater.overlay
+        app, fl = self.make(opacity=0.7)
+        a70 = int(round(0.7 * 255))
+        # 圆标：颜色键 #ff00fe 和 alpha 一起设，四角继续抠成透明
+        self.assertEqual(attrs(fl.icon_hwnd), (0x00fe00ff, a70, ov.LWA_COLORKEY | ov.LWA_ALPHA))
+        self.assertEqual(attrs(fl.panel_hwnd), (0, a70, ov.LWA_ALPHA))
+        # 开、关鼠标穿透：面板仍然是 70%
+        fl.set_click_through(True)
+        self.assertEqual(attrs(fl.panel_hwnd)[1:], (a70, ov.LWA_ALPHA))
+        fl.set_click_through(False)
+        self.assertEqual(attrs(fl.panel_hwnd)[1:], (a70, ov.LWA_ALPHA))
+        fl.set_click_through(True)
+        fl.set_opacity(0.5)  # 穿透开着时调透明度：穿透保持
+        ex = ov._user32.GetWindowLongPtrW(fl.panel_hwnd, ov.GWL_EXSTYLE)
+        self.assertTrue(ex & ov.WS_EX_TRANSPARENT)
+        self.assertEqual(attrs(fl.panel_hwnd)[1], int(round(0.5 * 255)))
+        self.assertEqual(attrs(fl.icon_hwnd), (0x00fe00ff, int(round(0.5 * 255)), ov.LWA_COLORKEY | ov.LWA_ALPHA))
+        # 收起再展开面板、隐藏再显示：不透明度不丢
+        fl.toggle()
+        fl.toggle()
+        fl._hidden_user = True
+        fl._apply_visibility()
+        fl._hidden_user = False
+        fl._apply_visibility()
+        self.assertEqual(attrs(fl.panel_hwnd)[1], int(round(0.5 * 255)))
+        self.assertEqual(attrs(fl.icon_hwnd)[1:], (int(round(0.5 * 255)), ov.LWA_COLORKEY | ov.LWA_ALPHA))
+        # 数值卡片也跟着
+        fl._render_tip("item_a")
+        fl._place_tip(fl.panel.winfo_rooty() + 10)
+        self.assertEqual(attrs(fl.tip_hwnd)[1], int(round(0.5 * 255)))
+
+    @unittest.skipUnless(floater.overlay.IS_WIN, "只在 Windows 上有分层窗口")
+    def test_windows_shop_marks_and_badges_stay_opaque(self):
+        import ctypes
+        from ctypes import wintypes
+        get = ctypes.windll.user32.GetLayeredWindowAttributes
+        get.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.COLORREF), ctypes.POINTER(ctypes.c_ubyte),
+                        ctypes.POINTER(wintypes.DWORD)]
+        ov = floater.overlay
+        app, fl = self.make(opacity=0.5)
+        marks = floater.ShopMarks(fl.root, pool=1)
+        badges = floater.SouvenirBadges(fl.root, fl.font_family, pool=1)
+        fl.set_opacity(0.4)
+        k, a, f = wintypes.COLORREF(), ctypes.c_ubyte(), wintypes.DWORD()
+        self.assertTrue(get(ov.root_hwnd(marks.wins[0]["top"]), ctypes.byref(k), ctypes.byref(a), ctypes.byref(f)))
+        self.assertEqual((a.value, f.value), (255, ov.LWA_COLORKEY))  # 商店框：只抠颜色键，不透明
+        hwnd = ov.root_hwnd(badges.wins[0]["top"])
+        ex = ov._user32.GetWindowLongPtrW(hwnd, ov.GWL_EXSTYLE)
+        self.assertFalse(ex & ov.WS_EX_LAYERED)  # 角标：普通窗口，完全不透明
 
 
 if __name__ == "__main__":

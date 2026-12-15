@@ -83,6 +83,134 @@ class FloatScaleConfigTest(unittest.TestCase):
                 self.assertEqual(config.float_scale(config.load()["floater"]), 1.25)
 
 
+class FloatOpacityConfigTest(unittest.TestCase):
+    def test_default(self):
+        self.assertEqual(config.FLOAT_OPACITY_DEFAULT, 1.0)
+        self.assertEqual((config.FLOAT_OPACITY_MIN, config.FLOAT_OPACITY_MAX), (0.4, 1.0))
+        self.assertEqual(config.float_opacity(None), 1.0)
+        self.assertEqual(config.float_opacity({}), 1.0)
+        self.assertEqual(config.float_opacity({"float_scale": 1.2}), 1.0)
+
+    def test_clamp_to_range(self):
+        self.assertEqual(config.clamp_float_opacity(0.4), 0.4)
+        self.assertEqual(config.clamp_float_opacity(1), 1.0)
+        self.assertEqual(config.clamp_float_opacity(0.7), 0.7)
+        self.assertEqual(config.clamp_float_opacity(0.39), 0.4)
+        self.assertEqual(config.clamp_float_opacity(0), 0.4)
+        self.assertEqual(config.clamp_float_opacity(-1), 0.4)
+        self.assertEqual(config.clamp_float_opacity(1.01), 1.0)
+        self.assertEqual(config.clamp_float_opacity(80), 1.0)  # 误传百分数：按上限
+        self.assertEqual(config.clamp_float_opacity(0.654), 0.65)
+
+    def test_invalid_values(self):
+        for bad in (None, "0.7", True, False, float("nan"), float("inf"), float("-inf"), [0.7], {"v": 1}):
+            self.assertIsNone(config.clamp_float_opacity(bad), bad)
+            self.assertEqual(config.float_opacity({"float_opacity": bad}), 1.0, bad)
+
+    def test_saved_value_read_back_clamped(self):
+        self.assertEqual(config.float_opacity({"float_opacity": 0.55}), 0.55)
+        self.assertEqual(config.float_opacity({"float_opacity": 0.1}), 0.4)
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = os.path.join(d, "config.json")
+            with mock.patch.object(paths, "CONFIG_JSON", cfg_path), mock.patch.object(paths, "DATA_DIR", d):
+                config.save({"floater": {"float_opacity": 0.75}})
+                self.assertEqual(config.float_opacity(config.load()["floater"]), 0.75)
+
+
+class _FakeUser32:
+    """记录窗口扩展样式和 SetLayeredWindowAttributes 调用，不碰真实窗口。"""
+
+    def __init__(self, ex=0):
+        self.ex = ex
+        self.lwa: list[tuple] = []
+
+    def GetWindowLongPtrW(self, hwnd, idx):
+        return self.ex
+
+    def SetWindowLongPtrW(self, hwnd, idx, v):
+        self.ex = v
+        return 0
+
+    def SetLayeredWindowAttributes(self, hwnd, key, alpha, flags):
+        self.lwa.append((key, alpha, flags))
+        return 1
+
+    def SetWindowPos(self, *a):
+        return 1
+
+
+class OverlayOpacityTest(unittest.TestCase):
+    """透明度：alpha = round(不透明度 × 255)；抠色透明的圆标必须 LWA_COLORKEY | LWA_ALPHA 一起设；
+    开关鼠标穿透不会把面板改回完全不透明。"""
+
+    def fake(self, ex=0):
+        u = _FakeUser32(ex)
+        for p in (mock.patch.object(overlay, "IS_WIN", True),
+                  mock.patch.object(overlay, "_user32", u, create=True),
+                  mock.patch.object(overlay, "wintypes", mock.Mock(), create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        return u
+
+    def test_alpha_byte(self):
+        self.assertEqual(overlay.alpha_byte(1.0), 255)
+        self.assertEqual(overlay.alpha_byte(0.4), 102)
+        self.assertEqual(overlay.alpha_byte(0.7), int(round(0.7 * 255)))
+        self.assertEqual(overlay.alpha_byte(0.55), int(round(0.55 * 255)))
+        self.assertEqual(overlay.alpha_byte(2), 255)
+        self.assertEqual(overlay.alpha_byte(-1), 0)
+        for bad in (None, "x", float("nan")):
+            self.assertEqual(overlay.alpha_byte(bad), 255, bad)
+
+    def test_layered_attrs_keeps_color_key(self):
+        key = (0xff, 0x00, 0xfe)
+        self.assertEqual(overlay.colorref(key), 0x00fe00ff)
+        self.assertEqual(overlay.layered_attrs(0.7, key),
+                         (0x00fe00ff, 178, overlay.LWA_COLORKEY | overlay.LWA_ALPHA))
+        self.assertEqual(overlay.layered_attrs(1.0, key), (0x00fe00ff, 255, overlay.LWA_COLORKEY | overlay.LWA_ALPHA))
+        self.assertEqual(overlay.layered_attrs(0.7), (0, 178, overlay.LWA_ALPHA))
+
+    def test_set_opacity_icon_uses_colorkey_and_alpha(self):
+        u = self.fake(overlay.WS_EX_LAYERED)  # 圆标：Tk 的 -transparentcolor 已经把它设成分层窗口
+        got = overlay.set_opacity(1, 0.6, (0xff, 0x00, 0xfe))
+        self.assertEqual(got, (0x00fe00ff, 153, 3))
+        self.assertEqual(u.lwa[-1], (0x00fe00ff, 153, overlay.LWA_COLORKEY | overlay.LWA_ALPHA))
+
+    def test_set_opacity_panel(self):
+        u = self.fake(0)
+        self.assertIsNone(overlay.set_opacity(1, 1.0))  # 普通窗口、完全不透明：不改成分层窗口
+        self.assertEqual((u.ex, u.lwa), (0, []))
+        overlay.set_opacity(1, 0.7)
+        self.assertTrue(u.ex & overlay.WS_EX_LAYERED)
+        self.assertEqual(u.lwa[-1], (0, 178, overlay.LWA_ALPHA))
+        overlay.set_opacity(1, 1.0)  # 调回 100%：分层窗口按 255 重设
+        self.assertEqual(u.lwa[-1], (0, 255, overlay.LWA_ALPHA))
+        self.assertIsNone(overlay.set_opacity(None, 0.5))
+
+    def test_click_through_keeps_opacity(self):
+        u = self.fake(0)
+        overlay.set_opacity(1, 0.7)
+        overlay.set_click_through(1, True, 0.7)
+        self.assertTrue(u.ex & overlay.WS_EX_TRANSPARENT)
+        self.assertEqual(u.lwa[-1], (0, 178, overlay.LWA_ALPHA))  # 不是写死的 255
+        overlay.set_click_through(1, False, 0.7)
+        self.assertFalse(u.ex & overlay.WS_EX_TRANSPARENT)
+        self.assertTrue(u.ex & overlay.WS_EX_LAYERED)
+        self.assertEqual(u.lwa[-1], (0, 178, overlay.LWA_ALPHA))
+        self.assertTrue(all(a == 178 for _, a, _ in u.lwa))
+        # 默认不透明度 100%：和以前一样设 255
+        u2 = self.fake(0)
+        overlay.set_click_through(1, True)
+        self.assertEqual(u2.lwa[-1], (0, 255, overlay.LWA_ALPHA))
+        overlay.set_click_through(1, False)
+        self.assertEqual(u2.lwa[-1], (0, 255, overlay.LWA_ALPHA))
+
+    def test_shop_frames_stay_opaque(self):
+        u = self.fake(0)
+        overlay.make_frame_window(1, (0xff, 0x00, 0xfe))
+        self.assertEqual(u.lwa, [(0x00fe00ff, 255, overlay.LWA_COLORKEY)])
+
+
 class DisplayModeTest(unittest.TestCase):
     def write_video(self, steam, account, fullscreen, borderless, mtime):
         p = os.path.join(steam, "userdata", account, "570", "local", "cfg", "video.txt")

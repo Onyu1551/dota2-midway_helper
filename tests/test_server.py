@@ -323,7 +323,8 @@ class WatchSettingsServerTest(unittest.TestCase):
         # 商店画框、纪念品选取率角标、商店装备选取率角标默认打开；测试里没有读屏线程，所以标为不可用（详情页不显示这几个开关）
         self.assertEqual(body["settings"], {"only_with_dota": True, "click_through": False,
                                             "shop_marks": True, "souvenir_hints": True, "shop_pick_hints": True,
-                                            "float_scale": 1.0, "shop_marks_available": False})
+                                            "float_scale": 1.0, "float_opacity": 1.0,
+                                            "shop_marks_available": False})
         self.assertEqual(self.cfg["floater"], {"x": 1, "only_with_dota": True})  # 其他字段保留
         self.assertTrue(self.saved[-1]["floater"]["only_with_dota"])
         self.assertTrue(self.advice()["settings"]["only_with_dota"])
@@ -372,6 +373,35 @@ class WatchSettingsServerTest(unittest.TestCase):
         self.cfg["floater"]["float_scale"] = "oops"
         self.assertEqual(self.advice()["settings"]["float_scale"], 1.0)
         self.cfg["floater"] = {"x": 1}  # 还原，别影响同一个类里的其他测试
+
+    def test_float_opacity_setting(self):
+        self.assertEqual(self.advice()["settings"]["float_opacity"], 1.0)  # 默认完全不透明
+        _, body = post(self.base + "/api/settings", {"float_opacity": 0.7})
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["settings"]["float_opacity"], 0.7)
+        self.assertEqual(self.cfg["floater"]["float_opacity"], 0.7)
+        self.assertEqual(self.saved[-1]["floater"]["float_opacity"], 0.7)  # 持久化到 config.json
+        self.assertEqual(self.cfg["floater"]["x"], 1)
+        self.assertEqual(self.advice()["settings"]["float_opacity"], 0.7)
+        # 超出 40%~100% 的按边界保存
+        self.assertEqual(post(self.base + "/api/settings", {"float_opacity": 0.1})[1]["settings"]["float_opacity"], 0.4)
+        self.assertEqual(post(self.base + "/api/settings", {"float_opacity": 5})[1]["settings"]["float_opacity"], 1.0)
+        self.assertEqual(post(self.base + "/api/settings", {"float_opacity": 0.555})[1]["settings"]["float_opacity"],
+                         0.56)
+        # 不是数字（字符串、布尔、NaN、空）：拒绝，原值不变
+        for bad in ("half", True, False, float("nan"), None, [0.5], {"v": 0.5}):
+            _, body = post(self.base + "/api/settings", {"float_opacity": bad})
+            self.assertFalse(body["ok"], bad)
+            self.assertIn("不透明度", body["error"])
+            self.assertEqual(self.cfg["floater"]["float_opacity"], 0.56)
+        # 和大小一起改：互不影响；一个不合法时整次都不保存
+        _, body = post(self.base + "/api/settings", {"float_opacity": 0.8, "float_scale": 1.2})
+        self.assertEqual((body["settings"]["float_opacity"], body["settings"]["float_scale"]), (0.8, 1.2))
+        self.assertFalse(post(self.base + "/api/settings", {"float_opacity": 0.5, "float_scale": "x"})[1]["ok"])
+        self.assertEqual(self.cfg["floater"]["float_opacity"], 0.8)
+        self.cfg["floater"]["float_opacity"] = "oops"  # 手改 config.json 写坏了：按默认值
+        self.assertEqual(self.advice()["settings"]["float_opacity"], 1.0)
+        self.cfg["floater"] = {"x": 1}
 
     def test_ready_antique_and_achievement_flag(self):
         with open(FIXTURE, encoding="utf-8") as f:

@@ -420,71 +420,83 @@ $('#sec-settings .body').addEventListener('change', ev => {
   if (k) postJSON('/api/settings', { [k]: ev.target.checked });
 });
 
-// ---------- 悬浮窗大小（80%~150%，步进 5%）----------
-// 控件只建一次：页面每次收到新数据都会重画设置区，重建滑块会打断正在进行的拖动
-const FS = { min: 80, max: 150, step: 5, presets: [85, 100, 120, 140] };
-let fsBusy = false, fsTimer = null, fsSent = null;
-
-function fsClamp(v) {
-  v = Math.round(Number(v) / FS.step) * FS.step;
-  return Math.min(FS.max, Math.max(FS.min, Number.isFinite(v) ? v : 100));
-}
-
-function fsShow(pct) {
-  const box = $('#float-scale');
-  const r = box.querySelector('input[type="range"]');
-  if (Number(r.value) !== pct) r.value = pct;
-  r.style.setProperty('--p', `${(pct - FS.min) / (FS.max - FS.min) * 100}%`);
-  r.setAttribute('aria-valuetext', `${pct}%`);
-  box.querySelector('.fs-val').textContent = `${pct}%`;
-  box.querySelectorAll('[data-fs]').forEach(b => b.classList.toggle('on', Number(b.dataset.fs) === pct));
-  box.querySelector('.fs-reset').disabled = pct === 100;
-}
-
-function fsSend(pct, now) {
-  clearTimeout(fsTimer);
-  const go = async () => {
-    fsSent = pct;
-    const j = await postJSON('/api/settings', { float_scale: pct / 100 });
-    if (fsSent === pct) fsSent = null;
-    if (j && j.ok && !fsBusy) fsShow(fsClamp(j.settings.float_scale * 100));
+// ---------- 悬浮窗大小（80%~150%）和不透明度（40%~100%），步进 5% ----------
+// 控件只建一次：页面每次收到新数据都会重画设置区，重建滑块会打断正在进行的拖动。
+// 游戏里面板「调整」区改了值，推送过来的数据会同步到这里
+function pctSlider(o) {
+  let busy = false, timer = null, sent = null;
+  const box = () => $(o.sel);
+  const clamp = v => {
+    v = Math.round(Number(v) / o.step) * o.step;
+    return Math.min(o.max, Math.max(o.min, Number.isFinite(v) ? v : o.def));
   };
-  if (now) go(); else fsTimer = setTimeout(go, 160);
-}
-
-function fsPick(pct, now) {
-  pct = fsClamp(pct);
-  fsShow(pct);
-  fsSend(pct, now);
-}
-
-function renderFloatScale(s) {
-  const box = $('#float-scale');
-  if (!box.firstChild) {
-    box.innerHTML = `<div class="fs-box">
-      <div class="fs-head"><span class="fs-title">悬浮窗大小</span><span class="fs-val">100%</span>
-        <button type="button" class="fs-reset" title="恢复默认 100%">重置</button></div>
-      <div class="fs-row"><span class="fs-a s" aria-hidden="true">A</span>
-        <input type="range" min="${FS.min}" max="${FS.max}" step="${FS.step}" value="100" aria-label="悬浮窗大小">
-        <span class="fs-a l" aria-hidden="true">A</span></div>
-      <div class="fs-presets">${FS.presets.map(p => `<button type="button" data-fs="${p}">${p}%</button>`).join('')}</div>
-      <div class="fs-note">圆标、面板、文字和物品图标一起等比缩放，拖动后立即生效，不用重启；在游戏里按住 Ctrl 在面板或圆标上滚动滚轮也能调。</div>
-    </div>`;
-    const r = box.querySelector('input[type="range"]');
-    r.addEventListener('pointerdown', () => { fsBusy = true; });
-    window.addEventListener('pointerup', () => { fsBusy = false; });
-    r.addEventListener('input', () => { fsBusy = true; fsPick(r.value, false); });
-    r.addEventListener('change', () => { fsBusy = false; fsPick(r.value, true); });
-    box.addEventListener('click', ev => {
-      const b = ev.target.closest('button');
-      if (!b) return;
-      fsPick(b.classList.contains('fs-reset') ? 100 : b.dataset.fs, true);
-    });
+  function show(pct) {
+    const b = box();
+    const r = b.querySelector('input[type="range"]');
+    if (Number(r.value) !== pct) r.value = pct;
+    r.style.setProperty('--p', `${(pct - o.min) / (o.max - o.min) * 100}%`);
+    r.setAttribute('aria-valuetext', `${pct}%`);
+    b.querySelector('.fs-val').textContent = `${pct}%`;
+    b.querySelectorAll('[data-fs]').forEach(x => x.classList.toggle('on', Number(x.dataset.fs) === pct));
+    b.querySelector('.fs-reset').disabled = pct === o.def;
   }
-  // 拖动中、或刚发出去的值还没生效时，不用推送过来的旧值覆盖滑块
-  if (fsBusy || fsSent != null) return;
-  fsShow(fsClamp((s.float_scale ?? 1) * 100));
+  function send(pct, now) {
+    clearTimeout(timer);
+    const go = async () => {
+      sent = pct;
+      const j = await postJSON('/api/settings', { [o.key]: pct / 100 });
+      if (sent === pct) sent = null;
+      if (j && j.ok && !busy) show(clamp(j.settings[o.key] * 100));
+    };
+    if (now) go(); else timer = setTimeout(go, 160);
+  }
+  function pick(pct, now) {
+    pct = clamp(pct);
+    show(pct);
+    send(pct, now);
+  }
+  return function render(s) {
+    const b = box();
+    if (!b.firstChild) {
+      b.innerHTML = `<div class="fs-box">
+        <div class="fs-head"><span class="fs-title">${o.title}</span><span class="fs-val">${o.def}%</span>
+          <button type="button" class="fs-reset" title="恢复默认 ${o.def}%">重置</button></div>
+        <div class="fs-row">${o.lo}
+          <input type="range" min="${o.min}" max="${o.max}" step="${o.step}" value="${o.def}" aria-label="${o.title}">
+          ${o.hi}</div>
+        <div class="fs-presets">${o.presets.map(p => `<button type="button" data-fs="${p}">${p}%</button>`).join('')}</div>
+        <div class="fs-note">${o.note}</div>
+      </div>`;
+      const r = b.querySelector('input[type="range"]');
+      r.addEventListener('pointerdown', () => { busy = true; });
+      window.addEventListener('pointerup', () => { busy = false; });
+      r.addEventListener('input', () => { busy = true; pick(r.value, false); });
+      r.addEventListener('change', () => { busy = false; pick(r.value, true); });
+      b.addEventListener('click', ev => {
+        const x = ev.target.closest('button');
+        if (!x) return;
+        pick(x.classList.contains('fs-reset') ? o.def : x.dataset.fs, true);
+      });
+    }
+    // 拖动中、或刚发出去的值还没生效时，不用推送过来的旧值覆盖滑块
+    if (busy || sent != null) return;
+    show(clamp((s[o.key] ?? 1) * 100));
+  };
 }
+
+const renderFloatScale = pctSlider({
+  sel: '#float-scale', key: 'float_scale', title: '悬浮窗大小', min: 80, max: 150, step: 5, def: 100,
+  presets: [85, 100, 120, 140],
+  lo: '<span class="fs-a s" aria-hidden="true">A</span>', hi: '<span class="fs-a l" aria-hidden="true">A</span>',
+  note: '圆标、面板、文字和物品图标一起等比缩放，拖动后立即生效，不用重启；游戏里点面板上的「调整」，或按住 Ctrl 在面板、圆标上滚动滚轮也能调。',
+});
+
+const renderFloatOpacity = pctSlider({
+  sel: '#float-opacity', key: 'float_opacity', title: '悬浮窗不透明度', min: 40, max: 100, step: 5, def: 100,
+  presets: [60, 80, 100],
+  lo: '<span class="fs-o lo" aria-hidden="true"></span>', hi: '<span class="fs-o hi" aria-hidden="true"></span>',
+  note: '作用于悬浮面板、物品数值卡片和圆标，调低后能透过面板看到游戏画面；商店里的框和选取率角标始终不透明。',
+});
 
 // ---------- 成就 ----------
 let hideDone = localStorage.getItem('ach:hideDone') === '1';
@@ -566,6 +578,7 @@ function render(adv) {
   $('#sec-ach .body').innerHTML = renderAch(adv);
   $('#settings-opts').innerHTML = renderSettings(adv);
   renderFloatScale(adv.settings || {});
+  renderFloatOpacity(adv.settings || {});
   $('#ach-count').textContent = adv.progress ? `已完成 ${adv.progress.done_count}/${adv.progress.total}` : '';
 
   const m = st.meta || {};

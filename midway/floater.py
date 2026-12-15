@@ -30,6 +30,9 @@ C = {
     "icon": "#10141e", "icon_hover": "#192030",
     "tip": "#0c0f16", "tip_line": "#4f4122", "tip_glow": "#5a4820",
     "stat": "#9be2bf", "ab": "#d6c2ff", "hint": "#6b7385",
+    # 「调整」按钮按下时：暗金边框 + 亮金字；面板顶部调节区：比正文更深的次级底色，暗金细滑块
+    "btn_on": "#1f1a10", "btn_on_line": "#8a6d32", "adj_bg": "#0b0e15",
+    "track": "#2a2418", "track_fill": "#9c7a36", "knob": "#e7bd5f", "knob_edge": "#05070a",
 }
 # 下面的尺寸是「系统缩放 100%、悬浮窗大小 100%」时的逻辑像素；实际像素 = 数值 × 系统 DPI 缩放 × 悬浮窗大小，
 # 圆标、面板、卡片、文字、图标、内边距和行距全部乘同一个倍率，调大调小时整体等比变化
@@ -39,7 +42,7 @@ TIP_W = 360
 RING = {"wait": "#5a6274", "menu": "#3d8f6a", "live": "#4fd198", "manual": "#6cb8f6"}  # 圆标内层状态亮环
 KEY = "#ff00fe"  # 透明色：Windows 下这个颜色的像素完全透明，圆标四角不会挡住游戏
 ICON = 56  # 圆标直径
-PANEL_W = 440  # 最长的英雄名 + 金钱 + 四个按钮刚好排一行
+PANEL_W = 490  # 最长的英雄名（5 个字 + Lv30）+ 金钱 + 五个按钮（穿透/详情/调整/收起/退出）刚好排一行
 MAX_PANEL_RATIO = 0.78  # 面板最高占屏幕工作区的比例，超出部分用滚轮滚动
 # 字号（磅，系统缩放 100% 时 1 磅 = 4/3 像素）。创建字体时换算成负数字号（像素）：进程开了 Per-Monitor V2，
 # Tk 的正数磅值按启动时的 DPI 换算、而且只能取整数磅，乘上 0.85、1.35 这类倍率后会和框的大小对不上；
@@ -521,6 +524,90 @@ class SouvenirBadges:
         return X, Y, bw, bh, style
 
 
+class GoldSlider:
+    """面板调节区里的暗金细滑块（tk.Canvas 自绘）：暗金轨道、已选部分亮一点、亮金圆形滑钮。
+    点击轨道跳到那个位置，按住拖动连续调；值按 step 取整，变了才调 on_change(新值)。
+    拖动时按「按下那一刻」画布的屏幕位置和宽度换算：调大小会让面板和滑块一起变宽、挪位置，
+    按实时位置算会来回跳。"""
+
+    def __init__(self, master, lo: float, hi: float, step: float, value: float, on_change, bg: str):
+        self.lo, self.hi, self.step = lo, hi, step
+        self.value = value
+        self.on_change = on_change
+        self.h, self.r, self.track = 20, 6, 3
+        self._grab: tuple[int, int] | None = None
+        cv = self.cv = tk.Canvas(master, bg=bg, highlightthickness=0, bd=0, cursor="hand2", height=self.h, width=60)
+        cv.bind("<ButtonPress-1>", self._press)
+        cv.bind("<B1-Motion>", self._motion)
+        cv.bind("<ButtonRelease-1>", self._release)
+        cv.bind("<Configure>", lambda e: self.draw())
+
+    def resize(self, h: int, r: int, track: int):
+        self.h, self.r, self.track = h, r, track
+        self.cv.configure(height=h, width=max(40, 5 * h))
+        self.draw()
+
+    def snap(self, v: float) -> float:
+        v = max(self.lo, min(v, self.hi))
+        return round(self.lo + round((v - self.lo) / self.step) * self.step, 2)
+
+    def _span(self, w: int) -> tuple[float, float]:
+        pad = self.r + 1
+        return pad, max(pad + 1, w - pad)
+
+    def value_at(self, x: float, width: int) -> float:
+        """画布里横坐标 x（宽 width 时）对应的值。"""
+        x0, x1 = self._span(width)
+        frac = max(0.0, min((x - x0) / (x1 - x0), 1.0))
+        return self.snap(self.lo + frac * (self.hi - self.lo))
+
+    def set(self, v: float):
+        if v != self.value:
+            self.value = v
+            self.draw()
+
+    def draw(self):
+        cv = self.cv
+        w = cv.winfo_width()
+        if w <= 1:
+            w = int(cv.cget("width"))
+        cy = self.h / 2
+        x0, x1 = self._span(w)
+        xv = x0 + (x1 - x0) * (self.value - self.lo) / (self.hi - self.lo)
+        cv.delete("all")
+        cv.create_line(x0, cy, x1, cy, fill=C["track"], width=self.track, capstyle="round")
+        cv.create_line(x0, cy, xv, cy, fill=C["track_fill"], width=self.track, capstyle="round")
+        r = self.r
+        cv.create_oval(xv - r, cy - r, xv + r, cy + r, fill=C["knob"], outline=C["knob_edge"], width=1)
+        hi = max(1, r // 3)  # 滑钮上的一点高光，和详情页滑块的径向渐变呼应
+        cv.create_oval(xv - hi, cy - r * 0.55 - hi / 2, xv + hi, cy - r * 0.55 + hi * 1.5, fill="#fff3cc", outline="")
+
+    def _drag_to(self, x_root: int):
+        rootx, width = self._grab or (self.cv.winfo_rootx(), self.cv.winfo_width())
+        v = self.value_at(x_root - rootx, width)
+        if v != self.value:
+            self.value = v
+            self.draw()
+            self.on_change(v)
+
+    def _press(self, e):
+        self._grab = (self.cv.winfo_rootx(), self.cv.winfo_width())
+        self._drag_to(e.x_root)
+        return "break"
+
+    def _motion(self, e):
+        if self._grab:
+            self._drag_to(e.x_root)
+        return "break"
+
+    def _release(self, e):
+        if self._grab:
+            self._drag_to(e.x_root)
+        self._grab = None
+        self.draw()
+        return "break"
+
+
 class Floater:
     def __init__(self, app, open_details, cfg: dict, save_cfg=None, log=print, use_hotkeys: bool = True):
         overlay.set_dpi_aware()
@@ -547,6 +634,9 @@ class Floater:
         self.dpi_scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
         self.user_scale = config.float_scale(f0)
         self.scale = self.dpi_scale * self.user_scale
+        # 不透明度：悬浮面板、数值卡片和圆标一起用；商店框和选取率角标不受影响
+        self.opacity = config.float_opacity(f0)
+        self.adjust_open = False  # 面板顶部「调整」调节区展开了没有
         self.panel_open = False
         self.icon_hwnd = self.panel_hwnd = None
         self._stop = False
@@ -636,6 +726,7 @@ class Floater:
         r.deiconify()
         r.update_idletasks()
         self.icon_hwnd = overlay.make_overlay_window(r)
+        self._apply_opacity()
 
     def _layout_icon(self):
         """圆标画布大小、两层圆环和文字位置（随倍率变）。"""
@@ -670,18 +761,16 @@ class Floater:
         head.pack(fill="x")
         self.l_hero = tk.Label(head, text="", font=self.f_head, fg=C["text"], bg=C["head"], anchor="w")
         self.l_gold = tk.Label(head, text="", font=self.f_bold, fg=C["gold"], bg=C["head"])
-        # 按钮先摆：标题栏放不下时，挤的是左边的英雄名，按钮不会被裁掉
+        # 按钮先摆：标题栏放不下时，挤的是左边的英雄名，按钮不会被裁掉。
+        # 从右往左摆，屏幕上从左到右是 [穿透] [详情] [调整] [收起] [退出]
+        self._btn_on: set = set()  # 处于按下状态的按钮（「调整」展开时）
         self._head_btns = []
-        for text, cmd in (("退出", self._quit), ("收起", self.toggle), ("详情", self._details),
-                          ("穿透", lambda: self.set_click_through(True))):
-            b = tk.Label(head, text=text, font=self.f_body, fg=C["dim"], bg=C["btn"], cursor="hand2",
-                         highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["line"])
+        for text, cmd in (("退出", self._quit), ("收起", self.toggle), ("调整", self.toggle_adjust),
+                          ("详情", self._details), ("穿透", lambda: self.set_click_through(True))):
+            b = self._make_btn(head, text, cmd)
             b.pack(side="right")
             self._head_btns.append(b)
-            b.bind("<ButtonRelease-1>", lambda e, c=cmd: c())
-            b.bind("<Enter>", lambda e, w=b: w.configure(fg=C["text"], bg=C["btn_hover"],
-                                                        highlightbackground=C["gold"]))
-            b.bind("<Leave>", lambda e, w=b: w.configure(fg=C["dim"], bg=C["btn"], highlightbackground=C["line"]))
+        self.b_adjust = self._head_btns[2]
         self.l_hero.pack(side="left")
         self.l_gold.pack(side="left")
         # 拖动面板标题栏也能移动（图标跟着走）
@@ -690,6 +779,7 @@ class Floater:
             w.bind("<B1-Motion>", self._motion)
             w.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=False))
 
+        self._build_adjust(inner)
         t = self.txt = tk.Text(inner, wrap="word", font=self.f_body, bg=C["bg"], fg=C["text"], bd=0,
                                highlightthickness=0, cursor="arrow", takefocus=0,
                                selectbackground=C["bg"], inactiveselectbackground=C["bg"])
@@ -710,7 +800,7 @@ class Floater:
         for seq in ("<Button-1>", "<B1-Motion>", "<Double-1>", "<Triple-1>"):
             t.bind(seq, lambda e: "break")  # 只读展示，禁止选中文字
         # 面板上按住 Ctrl 滚滚轮：调悬浮窗大小（不按 Ctrl 时照常滚动内容）
-        for w in (bar, head, self.l_hero, self.l_gold, t, *self._head_btns):
+        for w in (bar, head, self.l_hero, self.l_gold, t, *self._head_btns, *self._adj_widgets):
             w.bind("<Control-MouseWheel>", self._wheel_scale)
         # 面板第一次显示时文字区的实际宽度要等窗口真正铺开后才确定，宽度变化时重新量高度
         self._text_w = 0
@@ -730,8 +820,8 @@ class Floater:
         self.head.pack_configure(padx=px(10), pady=(px(6), px(6)))
         self.l_gold.pack_configure(padx=(px(6), 0))
         for b in self._head_btns:
-            b.configure(padx=px(7), pady=px(1))
-            b.pack_configure(padx=(px(4), 0))
+            b.configure(padx=px(6), pady=px(1))
+            b.pack_configure(padx=(px(3), 0))
         t = self.txt
         t.configure(padx=px(11), pady=px(3), spacing1=px(2), spacing3=px(1))
         t.pack_configure(pady=(px(4), px(6)))
@@ -739,6 +829,146 @@ class Floater:
         t.tag_configure("entry", lmargin2=px(12))
         for tag in ("h_ok", "h_warn", "h_info", "h_aug", "h_star"):
             t.tag_configure(tag, spacing1=px(9), spacing3=px(1))
+        self._layout_adjust()
+
+    def _make_btn(self, parent, text: str, cmd) -> tk.Label:
+        """黑曜石底的小按钮：悬停时亮字 + 金边；处于按下状态（在 _btn_on 里）时暗金边框 + 亮金字。"""
+        b = tk.Label(parent, text=text, font=self.f_body, fg=C["dim"], bg=C["btn"], cursor="hand2",
+                     highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["line"])
+        b.bind("<ButtonRelease-1>", lambda e, c=cmd: c())
+        b.bind("<Enter>", lambda e, w=b: w.configure(fg=C["text"], bg=C["btn_hover"], highlightbackground=C["gold"],
+                                                      highlightcolor=C["gold"]))
+        b.bind("<Leave>", lambda e, w=b: self._style_btn(w))
+        return b
+
+    def _style_btn(self, b):
+        if b in self._btn_on:
+            b.configure(fg=C["note_fg"], bg=C["btn_on"], highlightbackground=C["btn_on_line"],
+                        highlightcolor=C["btn_on_line"])
+        else:
+            b.configure(fg=C["dim"], bg=C["btn"], highlightbackground=C["line"], highlightcolor=C["line"])
+
+    # ---------------------------------------------------------------- 面板里的「调整」调节区
+    def _build_adjust(self, inner):
+        """标题栏下面的调节区（点「调整」展开，默认收起不占地方）：大小 80%~150%、透明度 40%~100%，
+        每行 [名称] [−] 暗金细滑块 [+] 百分比 [重置]，点击、拖动都立即生效并保存。
+        调节区不在标题栏里，没绑面板拖动，拖滑块不会把面板一起拖走。"""
+        bg = C["adj_bg"]
+        adj = self.adj = tk.Frame(inner, bg=bg)
+        tk.Frame(adj, bg=C["line"], height=1).pack(side="bottom", fill="x")  # 底部细分隔线
+        body = self.adj_body = tk.Frame(adj, bg=bg)
+        body.pack(fill="x")
+        body.grid_columnconfigure(2, weight=1)
+        self._adj: dict[str, dict] = {}
+        self._adj_widgets = [adj, body]
+        rows = (("scale", "大小", config.FLOAT_SCALE_MIN, config.FLOAT_SCALE_MAX, config.FLOAT_SCALE_STEP,
+                 config.FLOAT_SCALE_DEFAULT, self._commit_scale),
+                ("opacity", "透明度", config.FLOAT_OPACITY_MIN, config.FLOAT_OPACITY_MAX,
+                 config.FLOAT_OPACITY_STEP, config.FLOAT_OPACITY_DEFAULT, self._commit_opacity))
+        for r, (key, label, lo, hi, step, default, commit) in enumerate(rows):
+            def nudge(d, k=key, st=step, c=commit):
+                c(round(self._adj_value(k) + d * st, 2))
+
+            name = tk.Label(body, text=label, font=self.f_body, fg=C["dim"], bg=bg, anchor="w")
+            minus = self._make_btn(body, "−", lambda n=nudge: n(-1))
+            slider = GoldSlider(body, lo, hi, step, self._adj_value(key), commit, bg)
+            plus = self._make_btn(body, "+", lambda n=nudge: n(1))
+            val = tk.Label(body, text="", font=self.f_bold, fg=C["note_fg"], bg=bg, width=5, anchor="e")
+            reset = self._make_btn(body, "重置", lambda c=commit, d=default: c(d))
+            for col, w in enumerate((name, minus, slider.cv, plus, val, reset)):
+                w.grid(row=r, column=col, sticky={0: "w", 2: "ew", 4: "e"}.get(col, ""))
+            self._adj[key] = {"name": name, "minus": minus, "slider": slider, "plus": plus, "val": val,
+                              "reset": reset}
+            self._adj_widgets += [name, minus, slider.cv, plus, val, reset]
+        self._sync_adjust()
+
+    def _layout_adjust(self):
+        """调节区的内边距、按钮留白和滑块尺寸，随悬浮窗大小等比缩放（字体是共用的命名字体，自动跟着变）。"""
+        px = self.px
+        self.adj_body.pack_configure(padx=px(10), pady=(px(6), px(6)))
+        for i, row in enumerate(self._adj.values()):
+            pady = (px(4) if i else 0, 0)
+            for k in ("minus", "plus", "reset"):
+                row[k].configure(padx=px(6), pady=0)
+            row["slider"].resize(px(20), max(4, px(6.5)), max(2, px(3)))
+            for k, padx in (("name", (0, px(8))), ("minus", (0, px(6))), ("plus", (px(6), px(6))),
+                            ("val", (0, px(8))), ("reset", 0)):
+                row[k].grid_configure(padx=padx, pady=pady)
+            row["slider"].cv.grid_configure(padx=0, pady=pady)
+
+    def _adj_value(self, key: str) -> float:
+        return self.user_scale if key == "scale" else self.opacity
+
+    def _sync_adjust(self):
+        """调节区的滑块和百分比跟当前的大小 / 不透明度对上（详情页、Ctrl+滚轮改了也一样）。"""
+        for key, row in self._adj.items():
+            v = self._adj_value(key)
+            row["slider"].set(v)
+            row["val"].configure(text=f"{round(v * 100)}%")
+
+    def toggle_adjust(self, on: bool | None = None):
+        """展开 / 收起面板顶部的调节区，并马上按新高度重新摆放面板（不超出屏幕工作区）。"""
+        on = (not self.adjust_open) if on is None else bool(on)
+        if on == self.adjust_open:
+            return
+        self.adjust_open = on
+        self._hide_tip()
+        if on:
+            self._btn_on.add(self.b_adjust)
+            self._sync_adjust()
+            self.adj.pack(fill="x", before=self.txt)
+        else:
+            self._btn_on.discard(self.b_adjust)
+            self.adj.pack_forget()
+        self._style_btn(self.b_adjust)
+        if self.panel_open and self._visible():
+            self._fit_panel()
+
+    def _persist(self, **kw):
+        """保存悬浮窗设置：和详情页走同一个入口（app.set_settings 会校验并加锁保存），详情页随后显示新值。"""
+        fn = getattr(self.app, "set_settings", None)
+        if fn and getattr(self.app, "cfg", None) is self.cfg:
+            fn(kw)
+        else:
+            self._save(**kw)
+
+    def _commit_scale(self, value):
+        s = config.clamp_float_scale(value)
+        if s is not None and self.set_scale(s):
+            self._persist(float_scale=s)
+
+    def _commit_opacity(self, value):
+        o = config.clamp_float_opacity(value)
+        if o is not None and self.set_opacity(o):
+            self._persist(float_opacity=o)
+
+    # ---------------------------------------------------------------- 不透明度
+    def set_opacity(self, opacity) -> bool:
+        """把悬浮面板、数值卡片和圆标的不透明度改成 opacity（40%~100%），立即生效。没变时返回 False。
+        商店框和选取率角标不跟着变，始终不透明。"""
+        o = config.clamp_float_opacity(opacity)
+        if o is None or o == self.opacity:
+            return False
+        self.opacity = o
+        self._apply_opacity()
+        self._sync_adjust()
+        self.log(f"悬浮窗不透明度改为 {round(o * 100)}%")
+        return True
+
+    def _apply_opacity(self):
+        """Windows：用 SetLayeredWindowAttributes 直接设。圆标四角靠颜色键 KEY 抠成透明，必须连颜色键一起设
+        （LWA_COLORKEY | LWA_ALPHA），不能用 Tk 的 -alpha，否则四角露出粉色。面板开着鼠标穿透时也保持这个不透明度。"""
+        if overlay.IS_WIN:
+            overlay.set_opacity(self.icon_hwnd, self.opacity, KEY_RGB)
+            overlay.set_opacity(self.panel_hwnd, self.opacity)
+            overlay.set_opacity(self.tip_hwnd, self.opacity)
+            return
+        for w in (self.root, getattr(self, "panel", None), getattr(self, "tip", None)):
+            if w is not None:
+                try:
+                    w.attributes("-alpha", self.opacity)
+                except tk.TclError:
+                    pass
 
     def _build_tip(self):
         tp = self.tip = tk.Toplevel(self.root)
@@ -777,6 +1007,7 @@ class Floater:
         tp.deiconify()
         tp.update_idletasks()
         self.tip_hwnd = overlay.make_overlay_window(tp)
+        self._apply_opacity()
         tp.withdraw()
 
     def _layout_tip(self):
@@ -803,6 +1034,7 @@ class Floater:
         self._layout_icon()
         self._layout_panel()
         self._layout_tip()
+        self._sync_adjust()
         size = self.px(ICON)
         screen = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         if self._follow:  # 没拖过：仍然贴着游戏画面右边缘
@@ -825,13 +1057,7 @@ class Floater:
     def _wheel_scale(self, e):
         """按住 Ctrl 滚滚轮：每格 ±5%，并保存到设置（详情页的滑块同步显示）。"""
         step = config.FLOAT_SCALE_STEP if e.delta > 0 else -config.FLOAT_SCALE_STEP
-        s = config.clamp_float_scale(round(self.user_scale + step, 2))
-        if self.set_scale(s):
-            fn = getattr(self.app, "set_settings", None)
-            if fn and getattr(self.app, "cfg", None) is self.cfg:
-                fn({"float_scale": s})
-            else:
-                self._save(float_scale=s)
+        self._commit_scale(round(self.user_scale + step, 2))
         return "break"
 
     def _panel_w_px(self) -> int:
@@ -1116,6 +1342,8 @@ class Floater:
             self.tip.deiconify()
             self.tip.update_idletasks()
             self.tip_hwnd = overlay.make_overlay_window(self.tip)
+            if overlay.IS_WIN:
+                overlay.set_opacity(self.tip_hwnd, self.opacity)
 
     def _fit_panel(self):
         """按内容调整面板高度：先按固定宽度排版，再量出文字实际占用的像素高度。"""
@@ -1131,6 +1359,8 @@ class Floater:
             res = res[0]
         text_h = int(res or 0) + 2 * int(str(t.cget("pady"))) + self.px(10)
         head_h = self.head_bar.winfo_reqheight() + 1 + 4  # 标题区 + 分隔线 + 两层边框
+        if self.adjust_open:
+            head_h += self.adj.winfo_reqheight()  # 展开的调节区
         _, top, _, bottom = self._area()
         self._panel_h = max(self.px(80), min(head_h + text_h, int((bottom - top) * MAX_PANEL_RATIO)))
         self._place_panel()
@@ -1178,7 +1408,9 @@ class Floater:
         self.panel.deiconify()
         self.panel.update_idletasks()
         self.panel_hwnd = overlay.make_overlay_window(self.panel)
-        overlay.set_click_through(self.panel_hwnd, self._click_through)
+        overlay.set_click_through(self.panel_hwnd, self._click_through, self.opacity)
+        if overlay.IS_WIN:
+            overlay.set_opacity(self.panel_hwnd, self.opacity)
 
     def _visible(self) -> bool:
         return not (self._hidden_user or self._hidden_auto)
@@ -1189,6 +1421,8 @@ class Floater:
             self.root.deiconify()
             self.root.update_idletasks()
             self.icon_hwnd = overlay.make_overlay_window(self.root)
+            if overlay.IS_WIN:
+                overlay.set_opacity(self.icon_hwnd, self.opacity, KEY_RGB)
             if self.panel_open:
                 self._show_panel()
                 self._render_panel()
@@ -1204,7 +1438,7 @@ class Floater:
         self._click_through = on
         if on:
             self._hide_tip()
-        overlay.set_click_through(self.panel_hwnd, on)
+        overlay.set_click_through(self.panel_hwnd, on, self.opacity)  # 开关穿透都保持当前不透明度
         if save:
             self._save(click_through=on)
         self.refresh(force=True)  # 面板顶部的提示行跟着变
@@ -1414,6 +1648,8 @@ class Floater:
             f = self.cfg.get("floater") or {}
             if config.float_scale(f) != self.user_scale:  # 详情页拖了「悬浮窗大小」滑块
                 self.set_scale(config.float_scale(f))
+            if config.float_opacity(f) != self.opacity:  # 详情页拖了「悬浮窗不透明度」滑块
+                self.set_opacity(config.float_opacity(f))
             if bool(f.get("click_through")) != self._click_through:  # 详情页改了设置
                 self.set_click_through(bool(f.get("click_through")), save=False)
             auto = False

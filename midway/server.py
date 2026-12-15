@@ -191,6 +191,8 @@ class App:
                 "shop_pick_hints": config.floater_flag(f, "shop_pick_hints"),
                 # 悬浮窗大小（倍率，乘在系统 DPI 缩放上），悬浮窗每 0.25 秒看一次，改了立即生效
                 "float_scale": config.float_scale(f),
+                # 悬浮面板、数值卡片和圆标的不透明度（40%~100%），商店框和角标不受影响
+                "float_opacity": config.float_opacity(f),
                 "shop_marks_available": self.shop_watch is not None}
 
     def set_settings(self, data: dict) -> dict:
@@ -201,6 +203,11 @@ class App:
             if scale is None:
                 return {"ok": False, "error": "悬浮窗大小要是数字"}
             changes["float_scale"] = scale  # 超出 80%~150% 的按边界保存
+        if "float_opacity" in data:
+            opacity = config.clamp_float_opacity(data["float_opacity"])
+            if opacity is None:
+                return {"ok": False, "error": "悬浮窗不透明度要是数字"}
+            changes["float_opacity"] = opacity  # 超出 40%~100% 的按边界保存
         if not changes:
             return {"ok": False, "error": "没有可改的设置"}
         self.update_config("floater", **changes)

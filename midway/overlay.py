@@ -177,16 +177,61 @@ def make_overlay_window(widget) -> int | None:
     return hwnd
 
 
-def set_click_through(hwnd: int | None, on: bool) -> None:
-    """鼠标穿透：点击和悬停都落到下面的游戏上。只对分层窗口生效，所以同时设成不透明的分层窗口。"""
+def alpha_byte(opacity) -> int:
+    """不透明度（0~1）→ SetLayeredWindowAttributes 的 alpha 字节（0~255）。"""
+    try:
+        v = float(opacity)
+    except (TypeError, ValueError):
+        return 255
+    if v != v:  # NaN
+        return 255
+    return max(0, min(255, int(round(v * 255))))
+
+
+def colorref(rgb: tuple[int, int, int]) -> int:
+    """(R, G, B) → Windows COLORREF（0x00BBGGRR）。"""
+    r, g, b = rgb
+    return r | (g << 8) | (b << 16)
+
+
+def layered_attrs(opacity, key_rgb: tuple[int, int, int] | None = None) -> tuple[int, int, int]:
+    """分层窗口要设的 (颜色键, alpha, 标志)。
+    有抠色透明（key_rgb，如悬浮圆标的 #ff00fe 四角）时必须 LWA_COLORKEY | LWA_ALPHA 一起设：
+    只设 LWA_ALPHA 会把颜色键冲掉，圆标四角露出粉红色。纯函数，便于测试。"""
+    a = alpha_byte(opacity)
+    if key_rgb is not None:
+        return colorref(key_rgb), a, LWA_COLORKEY | LWA_ALPHA
+    return 0, a, LWA_ALPHA
+
+
+def set_opacity(hwnd: int | None, opacity, key_rgb: tuple[int, int, int] | None = None) -> tuple | None:
+    """调整窗口不透明度（1.0 = 完全不透明），返回实际设下去的 (颜色键, alpha, 标志)；没设时返回 None。
+    不透明度小于 1 时把窗口设成分层窗口；已经是分层窗口（鼠标穿透开过、或者有抠色透明）的，按当前不透明度重设，
+    不会被写死成 255。用 Win32 直接设，不用 Tk 的 -alpha：Tk 会按它自己记的颜色键和不透明度重设分层属性。"""
+    if not (IS_WIN and hwnd):
+        return None
+    ex = _user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    a = alpha_byte(opacity)
+    if not ex & WS_EX_LAYERED:
+        if a >= 255 and key_rgb is None:
+            return None  # 普通窗口本来就不透明，不用改成分层窗口
+        _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+    attrs = layered_attrs(opacity, key_rgb)
+    _user32.SetLayeredWindowAttributes(hwnd, *attrs)
+    return attrs
+
+
+def set_click_through(hwnd: int | None, on: bool, opacity=1.0, key_rgb: tuple[int, int, int] | None = None) -> None:
+    """鼠标穿透：点击和悬停都落到下面的游戏上。只对分层窗口生效，所以同时设成分层窗口。
+    开、关穿透都按当前不透明度 opacity 重设分层属性（分层窗口不设属性时什么都不显示），不会把面板改回完全不透明。"""
     if not (IS_WIN and hwnd):
         return
     ex = _user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
     want = (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT) if on else (ex & ~WS_EX_TRANSPARENT)
     if want != ex:
         _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want)
-    if on:  # 分层窗口要设一次不透明度，否则什么都不显示
-        _user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+    if want & WS_EX_LAYERED:
+        _user32.SetLayeredWindowAttributes(hwnd, *layered_attrs(opacity, key_rgb))
 
 
 _proc_names: dict[int, str] = {}  # 进程 ID → 可执行文件名（小写），前台窗口每 0.25 秒查一次，缓存起来
@@ -274,8 +319,8 @@ def make_frame_window(hwnd: int | None, key_rgb: tuple[int, int, int]) -> None:
                                                                                            WS_EX_TRANSPARENT)
     if want != ex:
         _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want)
-    r, g, b = key_rgb
-    _user32.SetLayeredWindowAttributes(hwnd, r | (g << 8) | (b << 16), 255, LWA_COLORKEY)
+    # 商店框不跟悬浮窗的不透明度走：始终不透明，只抠掉颜色键
+    _user32.SetLayeredWindowAttributes(hwnd, colorref(key_rgb), 255, LWA_COLORKEY)
     _user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
 
