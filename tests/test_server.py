@@ -116,10 +116,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         html = body.decode("utf-8")
         self.assertIn("迷乱奇境助手", html)
-        # 「实用小技巧」卡片：和其他卡片一样点标题折叠（app.js 给所有 .card h2 绑定）
-        self.assertIn('<section class="card tips" id="sec-tips"><h2>实用小技巧</h2>', html)
-        for text in ("商店洗强化小技巧，百分百出纯净大炮", "把带邪异的恶魔刀锋丢地上", "用来合成极和大鞋"):
-            self.assertIn(text, html)
+        # 「实用小技巧」卡片已在 v1.6.0 移除，详情页不能再有它
+        self.assertNotIn("sec-tips", html)
+        self.assertNotIn("实用小技巧", html)
         self.assertEqual(get(self.base + "/static/app.js")[0], 200)
         # 本英雄商店池：Dota 2 商店风格图标墙，整格就是关注按钮（data-watch），悬停走 #tip（data-item）
         self.assertIn('id="sec-pool"', html)

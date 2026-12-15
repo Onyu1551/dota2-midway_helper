@@ -246,14 +246,8 @@ button.pk-btn.hot { color: #1b1408; background: linear-gradient(180deg, #f4d586,
 button.pk-btn:disabled { opacity: .5; cursor: default; }
 .warn-text { color: #f4d586; font-size: 12px; margin: 3px 0; }
 
-/* ---------- 关注、小技巧、设置 ---------- */
+/* ---------- 关注、设置 ---------- */
 .card.star { --accent: var(--gold); }
-.card.tips { --accent: var(--info); }
-.tip + .tip { margin-top: 9px; padding-top: 7px; border-top: 1px solid var(--hair); }
-.tip-title { font-weight: 600; color: var(--gold); margin-top: 2px; }
-.tip p { margin: 4px 0; }
-.tip ul { margin: 3px 0 0; padding-left: 18px; color: var(--dim); }
-.tip li + li { margin-top: 3px; }
 button.star { padding: 0 4px; line-height: 1.2; border: none; background: none; color: #5d6679; font-size: 15px; box-shadow: none; }
 button.star:hover { color: var(--gold); background: none; text-shadow: 0 0 8px rgba(231, 189, 95, .45); }
 button.star.on { color: var(--gold); background: none; text-shadow: 0 0 8px rgba(231, 189, 95, .35); }
