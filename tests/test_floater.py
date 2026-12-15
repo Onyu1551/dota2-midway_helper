@@ -1003,5 +1003,160 @@ class ShopGridSearchPanelTest(unittest.TestCase):
         self.assertFalse(fl._search_active)
 
 
+class _RouteApp(_GridApp):
+    """带高难通关路线（advisor 的 builds）和一键收藏的假 App。"""
+    ROUTES = [("p1", 7, 2511, ["item_d", "item_apex", "item_c"]), ("p2", 5, 2000, ["item_vambrace", "item_cloak"])]
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.batches = []
+
+    def advice(self):
+        a = super().advice()
+        cat = self.cat
+        a["builds"] = [{"id": pid, "diff": diff, "sec": sec,
+                        "items": [{"name": n, "cn": cat.cn(n), "watched": n in self.watch, "owned": n in self.items,
+                                   "antique": cat.kind(n) == "antique", "known": True} for n in names]}
+                       for pid, diff, sec, names in self.ROUTES]
+        return a
+
+    def apply_watch_batch(self, hero, items, replace=False):
+        self.batches.append((hero, list(items), replace))
+        for n in items:
+            if n not in self.watch:
+                self.watch.insert(0, n)
+        return {"ok": True}
+
+
+class RoutesPanelTest(unittest.TestCase):
+    """悬浮面板里的「高难路线（难6+）」：默认收起、点开显示前 3 套、点图标单件收藏、「全收藏」一键加入、随大小和透明度热更新。"""
+
+    def make(self, **kw):
+        import tkinter as tk
+        app = _RouteApp(**kw)
+        try:
+            fl = floater.Floater(app, open_details=lambda: None, cfg=app.cfg, use_hotkeys=False, log=lambda *a: None)
+        except tk.TclError as e:
+            self.skipTest(f"没有可用的 Tk 显示：{e}")
+        self.addCleanup(fl.root.destroy)
+        fl.refresh(force=True)
+        fl.toggle()
+        fl.root.update()
+        return app, fl
+
+    def hits(self, fl, kind):
+        return [h for h in fl._route_hits if h["kind"] == kind]
+
+    def click(self, fl, h):
+        x0, y0, x1, y1 = h["rect"]
+        fl.route_cv.event_generate("<ButtonRelease-1>", x=int((x0 + x1) / 2), y=int((y0 + y1) / 2))
+        fl.root.update()
+
+    def texts(self, cv):
+        return [cv.itemcget(i, "text") for i in cv.find_all() if cv.type(i) == "text"]
+
+    def test_pure_rows(self):
+        self.assertEqual(floater.build_time(2511), "41分51秒")
+        self.assertEqual(floater.build_time(None), "")
+        adv = _RouteApp(watch=["item_vambrace", "item_cloak"]).advice()
+        rows = floater.route_rows(adv)
+        self.assertEqual([(r["diff"], r["hi"], r["time"]) for r in rows], [(7, True, "41分51秒"), (5, False, "33分20秒")])
+        self.assertEqual(rows[0]["names"], ["item_d", "item_apex", "item_c"])
+        self.assertTrue(rows[1]["all_watched"])
+        adv["builds"] = adv["builds"] * 3
+        self.assertEqual(len(floater.route_rows(adv)), floater.ROUTE_MAX)  # 最多前 3 套
+        self.assertEqual(floater.route_rows(dict(adv, hero=None)), [])
+        self.assertEqual(compose(dict(adv, builds=[]))["routes"], [])  # 旧数据没有 builds：不显示折叠区
+
+    def test_folded_by_default_and_toggles(self):
+        app, fl = self.make(watch=["item_d"])
+        self.assertFalse(fl.routes_open())
+        self.assertIsNone(fl.route_cv)
+        text = fl.txt.get("1.0", "end")
+        self.assertIn("▸ 高难路线（难6+）", text)
+        self.assertIn("2 套", text)
+        self.assertLess(text.index("商店选装"), text.index("高难路线"))  # 紧跟在商店选装后面
+        h0 = fl._panel_h
+        idx = fl.txt.search("高难路线", "1.0")
+        x, y, w, h = fl.txt.bbox(idx)
+        fl.txt.event_generate("<Motion>", x=x + 2, y=y + h // 2)
+        fl.txt.event_generate("<ButtonRelease-1>", x=x + 2, y=y + h // 2)  # 点折叠头
+        fl.root.update()
+        self.assertTrue(fl.routes_open())
+        self.assertTrue(fl.route_cv.winfo_ismapped())
+        self.assertGreater(fl._panel_h, h0)
+        self.assertIn("▾ 高难路线", fl.txt.get("1.0", "end"))
+        self.assertEqual(len(self.hits(fl, "batch")), 2)
+        self.assertEqual(len(self.hits(fl, "item")), 5)
+        labels = self.texts(fl.route_cv)
+        for s in ("难7", "难5", "41分51秒", "全收藏"):
+            self.assertIn(s, labels)
+        self.assertLessEqual(int(fl.route_cv.cget("width")), fl.txt.winfo_width())
+        self.assertTrue(all(h["rect"][2] <= int(fl.route_cv.cget("width")) for h in fl._route_hits))
+        fl.refresh(force=True)  # 刷新后保持展开
+        self.assertTrue(fl.routes_open())
+        fl.toggle_routes()
+        self.assertFalse(fl.routes_open())
+        self.assertIsNone(fl.route_cv)
+
+    def test_click_icon_and_batch_watch(self):
+        app, fl = self.make()
+        fl.toggle_routes(True)
+        fl.root.update()
+        apex = next(h for h in self.hits(fl, "item") if h["name"] == "item_apex")
+        self.click(fl, apex)  # 单击图标：单件收藏
+        self.assertEqual(app.toggled, ["item_apex"])
+        apex = next(h for h in self.hits(fl, "item") if h["name"] == "item_apex")
+        self.assertEqual(fl.route_cv.itemcget(apex["border"], "outline"), floater.C["gold"])
+        self.click(fl, self.hits(fl, "batch")[0])  # 「全收藏」
+        self.assertEqual(app.batches, [(None, ["item_d", "item_apex", "item_c"], False)])
+        self.assertTrue(fl.routes_open())
+        first = [h for h in self.hits(fl, "item") if h["row"] == 0]
+        self.assertTrue(all(h["watched"] for h in first))
+        self.assertTrue(all(fl.route_cv.itemcget(h["border"], "outline") == floater.C["gold"] for h in first))
+        self.assertTrue(self.hits(fl, "batch")[0]["done"])
+        self.assertIn("已收藏", self.texts(fl.route_cv))
+        self.assertIn("关注", fl.txt.get("1.0", "end"))  # 关注区立刻出现
+        self.click(fl, self.hits(fl, "batch")[0])  # 已全收藏：再点不重复调用
+        self.assertEqual(len(app.batches), 1)
+
+    def test_hover_tip(self):
+        app, fl = self.make()
+        fl.toggle_routes(True)
+        fl.root.update()
+        h = self.hits(fl, "item")[0]
+        x0, y0, x1, y1 = h["rect"]
+        cv = fl.route_cv
+        cv.event_generate("<Motion>", x=int((x0 + x1) / 2), y=int((y0 + y1) / 2), rootx=cv.winfo_rootx() + int(x0) + 3,
+                          rooty=cv.winfo_rooty() + int(y0) + 3)
+        fl.root.update()
+        self.assertEqual(fl._tip_item, h["name"])
+        self.assertNotEqual(cv.itemcget(h["border"], "outline"), h["color"])
+        cv.event_generate("<Leave>")
+        self.assertEqual(cv.itemcget(h["border"], "outline"), h["color"])
+        if fl._tip_hide_job:
+            fl.root.after_cancel(fl._tip_hide_job)
+        fl._hide_tip()
+
+    def test_scale_and_opacity_hot_update(self):
+        app, fl = self.make()
+        fl.toggle_routes(True)
+        fl.root.update()
+        for s in (1.5, 0.8, 1.0):
+            fl.set_scale(s)
+            fl.root.update()
+            self.assertTrue(fl.routes_open())
+            h = self.hits(fl, "item")[0]
+            x0, y0, x1, y1 = h["rect"]
+            self.assertEqual((round(x1 - x0), round(y1 - y0)), (fl.px(floater.ROUTE_W), fl.px(floater.ROUTE_H)), s)
+            self.assertIn(fl.px(floater.ROUTE_H), app.icons.heights)
+            self.assertLessEqual(int(fl.route_cv.cget("width")), fl.txt.winfo_width())
+            self.assertTrue(all(hh["rect"][2] <= int(fl.route_cv.cget("width")) for hh in fl._route_hits))
+        self.assertTrue(fl.set_opacity(0.6))
+        fl.root.update()
+        self.assertEqual(fl.opacity, 0.6)
+        self.assertTrue(fl.route_cv.winfo_ismapped())
+
+
 if __name__ == "__main__":
     unittest.main()

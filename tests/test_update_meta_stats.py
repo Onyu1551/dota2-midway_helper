@@ -536,5 +536,172 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(doc, self.wf)
 
 
+def _pool_set(npc: str, n: int, skip: int = 0) -> list:
+    """npc 商店池里 n 件能算「成品 / 古董」的装备（跳过前 skip 件），用来拼假构筑。"""
+    gd = RULES["gamedata"]
+    ants = {a for p in gd["pools"].values() for a in p["antiques"]}
+    pool = REF["hero_pools"][npc]
+    ok = [x for x in pool["antiques"] + pool["items"] if metastats.item_kind(gd, x, ants) in ("antique", "regular")]
+    return ok[skip:skip + n]
+
+
+class _MM:
+    """拼假的 Midway of Madness 构筑列表和详情。"""
+
+    def __init__(self):
+        self.lib, self.det, self.n = {"asOf": "2026-12-15", "matches": []}, {}, 0
+
+    def add(self, players, diff, sec, won=True, slot=0):
+        """players：[(英雄短名, 装备列表, 纪念品, 强化短 id 列表), ...]，第 slot 个是发布者本人。"""
+        self.n += 1
+        pid = f"p{self.n:03d}"
+        self.lib["matches"].append({"difficulty": diff, "endedAt": 1_797_000_000 + self.n, "publication": {"id": pid},
+                                    "build": {"hero": players[slot][0], "slot": slot}})
+        ps = []
+        for i, (hero, items, souv, augs) in enumerate(players):
+            its = [{"name": n, "slot": s, "souvenir": 0,
+                    "affixes": [{"name": metastats.AFFIX + a} for a in (augs if s == 0 else augs[:1])]
+                    + [{"name": metastats.AFFIX + "eldritch_max_health"}]}
+                   for s, n in enumerate(items)]
+            its += [{"name": n, "slot": -1, "souvenir": 1, "affixes": None} for n in souv]
+            ps.append({"slot": i, "hero": hero, "items": its})
+        self.det[pid] = {"difficulty": diff, "won": won, "seconds": sec, "slot": slot, "players": ps}
+        return pid
+
+
+class HeroBuildsTest(unittest.TestCase):
+    """高难通关路线：只要胜利局、难 6+ 优先（高难在前、同难度用时短的在前）、不够补难 5、装备高度重合去重、残缺构筑过滤、
+    主角不够时补队友槽位；31 位英雄都有 slug，schema 仍是 1，v1.5.1 的客户端照样能读。"""
+    GYRO, LC = "npc_dota_hero_gyrocopter", "npc_dota_hero_legion_commander"
+
+    def setUp(self):
+        g = REF["hero_pools"][self.GYRO]
+        self.augs = REF["tujian_augments"]["heroes"][self.GYRO]
+        self.sv = g["souvenirs"][:2]
+        self.X, self.Y, self.Z = _pool_set(self.GYRO, 6), _pool_set(self.GYRO, 6, 6), _pool_set(self.GYRO, 5, 12)
+        self.assertEqual(len(self.Z), 5)
+        self.lc = _pool_set(self.LC, 5)
+
+    def mm(self):
+        mm = _MM()
+        gyro = lambda items, augs=None: ("gyrocopter", items, self.sv, augs or self.augs[:5])  # noqa: E731
+        mm.add([gyro(self.X)], 7, 2600)
+        self.fast = mm.add([gyro(list(reversed(self.X)))], 7, 2400)  # 和上一套装备完全相同、用时更短：留它
+        mm.add([gyro(self.X[:5] + [self.Y[0]])], 6, 2000)  # 和 X 有 5 件相同：去掉
+        self.y6 = mm.add([gyro(self.Y)], 6, 2300)
+        self.z5 = mm.add([gyro(self.Z)], 5, 2100)
+        mm.add([gyro(self.Z[:3])], 9, 1900)  # 只有 3 件成品：残缺，过滤
+        mm.add([gyro(self.Y[:2] + self.Z[:4])], 12, 1800, won=False)  # 输了：不要
+        # 军团指挥官只出现在别人发布的构筑里（队友槽位）：至少 4 件成品才补上
+        self.ally = mm.add([gyro(self.Z[1:4]), ("legion_commander", self.lc, [], [])], 6, 2500)
+        mm.add([gyro(self.X[:3]), ("legion_commander", self.lc[:3], [], [])], 8, 2200)
+        return mm
+
+    def test_order_dedupe_fallback_and_ally(self):
+        mm = self.mm()
+        out = U.hero_builds(mm.lib, mm.det, RULES, per_hero=3)
+        g = out[self.GYRO]["builds"]
+        self.assertEqual([(b["id"], b["diff"], b["sec"]) for b in g],
+                         [(self.fast, 7, 2400), (self.y6, 6, 2300), (self.z5, 5, 2100)])
+        self.assertEqual(out[self.GYRO]["n6"], 7)  # 难 6+ 的胜利主角构筑（含残缺的，不含输掉的）
+        top = g[0]
+        self.assertEqual(set(top["items"]), set(self.X))
+        gd = RULES["gamedata"]
+        ants = set(REF["hero_pools"][self.GYRO]["antiques"])
+        kinds = [x in ants for x in top["items"]]
+        self.assertEqual(kinds, sorted(kinds, reverse=True))  # 古董在前
+        self.assertEqual(top["souvenirs"], self.sv)
+        self.assertTrue(all(not x.startswith(U.SOUVENIR_PREFIX) for x in top["items"]))
+        self.assertEqual(top["augments"][0], self.augs[0])  # 镶嵌次数最多的在前，最多 4 个，邪异词缀不算
+        self.assertLessEqual(len(top["augments"]), U.BUILD_AUGS)
+        self.assertTrue(all(not a.startswith("eldritch_") for b in g for a in b["augments"]))
+        self.assertNotIn("ally", top)
+        lc = out[self.LC]
+        self.assertEqual(lc["n6"], 0)
+        self.assertEqual([(b["id"], b.get("ally")) for b in lc["builds"]], [(self.ally, 1)])
+        self.assertTrue(all(metastats._build_ok(b) for h in out.values() for b in h["builds"]))
+        self.assertTrue(gd)
+
+    def test_six_plus_first_then_five(self):
+        mm = self.mm()
+        two = U.hero_builds(mm.lib, mm.det, RULES, per_hero=2)[self.GYRO]["builds"]
+        self.assertEqual([b["diff"] for b in two], [7, 6])  # 难 6+ 够了就不补难 5
+        five = U.hero_builds(mm.lib, mm.det, RULES)[self.GYRO]["builds"]
+        self.assertEqual([b["diff"] for b in five], [7, 6, 5])  # 不够 5 套：补难 5
+
+    def test_attach_slugs_and_v151_compat(self):
+        mm = self.mm()
+        data, rep = U.build(synth_matches(520), mm.lib, mm.det, RULES)
+        text = U.check(data, RULES)
+        back = json.loads(text)
+        self.assertEqual(back["schema"], 1)
+        self.assertEqual(back["fields"], metastats.FIELDS)
+        self.assertEqual(set(back), {"schema", "meta", "fields", "heroes", "global"})
+        self.assertEqual(len(back["heroes"]), 31)
+        for npc, h in back["heroes"].items():
+            self.assertEqual(h["slug"], REF["hero_pools"][npc]["id"])
+            self.assertIn(f"hero={h['slug']}&", metastats.builds_url(h["slug"]))
+        self.assertEqual(metastats.builds_url(back["heroes"][self.LC]["slug"]),
+                         "https://midwaymadness.org/zh/builds?hero=legion_commander&difficulty=6plus")
+        self.assertEqual(rep["routes"]["builds"], sum(len(h["builds"]) for h in back["heroes"].values()))
+        self.assertEqual(len(back["heroes"][self.GYRO]["builds"]), 3)
+        _v151().validate(back)
+
+    def test_fallback_keeps_old_builds(self):
+        mm = self.mm()
+        old, _ = U.build(synth_matches(520), mm.lib, mm.det, RULES)
+        data, rep = U.build(synth_matches(600, seq0=5000), None, {}, RULES, fallback=old)
+        self.assertTrue(rep["community"]["fallback"])
+        self.assertEqual(data["heroes"][self.GYRO]["builds"], old["heroes"][self.GYRO]["builds"])
+        self.assertEqual(data["heroes"][self.GYRO]["n6"], old["heroes"][self.GYRO]["n6"])
+        self.assertTrue(all(h["slug"] for h in data["heroes"].values()))
+        U.check(data, RULES)
+
+    def test_validate_rejects_bad_builds(self):
+        mm = self.mm()
+        data, _ = U.build(synth_matches(520), mm.lib, mm.det, RULES)
+        for bad in ({"id": "x", "diff": "7", "sec": 1, "items": []}, {"id": "x", "diff": 7, "sec": 1, "items": ["x"] * 7},
+                    {"id": "x", "diff": 7, "sec": 1, "items": ["<script>"]}):
+            d = json.loads(json.dumps(data))
+            d["heroes"][self.GYRO]["builds"] = [bad]
+            with self.assertRaisesRegex(ValueError, "builds"):
+                metastats.validate(d)
+        d = json.loads(json.dumps(data))
+        d["heroes"][self.GYRO]["slug"] = "../x"
+        with self.assertRaisesRegex(ValueError, "slug"):
+            metastats.validate(d)
+
+    def test_bundled_has_routes_for_all_31(self):
+        with open(paths.META_STATS_JSON, encoding="utf-8") as f:
+            data = json.load(f)
+        metastats.validate(data)
+        _v151().validate(data)
+        self.assertLess(len(json.dumps(data, ensure_ascii=False).encode("utf-8")), 260 * 1024)
+        self.assertEqual({h["slug"] for h in data["heroes"].values()}, {p["id"] for p in REF["hero_pools"].values()})
+        for npc, h in data["heroes"].items():
+            self.assertTrue(1 <= len(h["builds"]) <= 5, npc)
+            diffs = [b["diff"] for b in h["builds"]]
+            self.assertEqual(diffs, sorted(diffs, reverse=True), npc)
+            self.assertTrue(all(len(b["items"]) >= U.BUILD_MIN_ITEMS for b in h["builds"]), npc)
+            for i, a in enumerate(h["builds"]):
+                for b in h["builds"][i + 1:]:
+                    self.assertFalse(U._overlaps(a["items"], b["items"]), npc)
+
+
+def _v151():
+    """v1.5.1 发布时的 midway/metastats.py（从 git 标签里取）：用来确认新数据旧客户端照样能读。没有 git 历史时跳过。"""
+    import subprocess
+    import types
+    try:
+        src = subprocess.run(["git", "show", "v1.5.1:midway/metastats.py"], cwd=ROOT, capture_output=True,
+                             check=True, timeout=30).stdout.decode("utf-8")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as e:
+        raise unittest.SkipTest(f"拿不到 v1.5.1 的 metastats.py：{e}")
+    mod = types.ModuleType("midway._metastats_v151")
+    mod.__package__ = "midway"
+    exec(compile(src, "metastats_v151.py", "exec"), mod.__dict__)
+    return mod
+
+
 if __name__ == "__main__":
     unittest.main()

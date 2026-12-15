@@ -10,6 +10,8 @@
       win_pct = 该英雄通关局里带它的比例，all_pct = 该英雄全部对局里带它的比例，n = 带它的人次。
   - 社区高难样本：Midway of Madness 公开的难度 5（木偶王）及以上胜利构筑，纪念品和镶嵌的强化。
       n5_pct = 该英雄这些构筑里带它的比例，n = 带它的构筑数。
+  - 高难通关路线（可选字段，旧数据没有）：heroes[npc].slug（网站英雄参数）、n6（难度 6+ 主角构筑数）、
+      builds（最多 5 套：{id, diff, sec, items, souvenirs, augments}，难度 6+ 优先，不够补难度 5）。
 两份都缺失、损坏或版本不对时 load() 返回空的 MetaStats，所有查询都返回 None，不影响助手启动。只用标准库。
 """
 from __future__ import annotations
@@ -18,9 +20,11 @@ import datetime
 import http.client
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import __version__, paths
@@ -30,6 +34,9 @@ MIN_HERO_N = 100  # 该英雄全服样本少于这么多人次时，标记为样
 MIN_HERO_N5 = 10  # 该英雄社区构筑少于这么多条时，标记为样本少
 HERO_PREFIX = "npc_dota_hero_"
 AFFIX = "item_dark_carnival_affix_"  # 强化 id 的公共前缀，文件里省掉
+# 英雄在 Midway of Madness 上难度 6+ 的玩家构筑列表（slug 是 heroes[npc].slug，31 位英雄都核对过能筛出来）
+BUILDS_URL = "https://midwaymadness.org/zh/builds?hero={slug}&difficulty=6plus"
+BUILD_URL = "https://midwaymadness.org/zh/publications/{id}/"  # 单个构筑的详情页（id 是 builds[].id）
 # 文件里每条记录是数组（省体积），字段依次是：
 FIELDS = {
     "item": ["win_pct", "all_pct", "n"],  # 该英雄：通关局选取率、全对局选取率、带它的人次
@@ -139,6 +146,35 @@ class MetaStats:
         """通用强化（强化增幅、物品基础属性……）在全部难度 5+ 胜利构筑里的选取率。"""
         return _rec(self._generic.get(_short(aug_id)), "global_pick5", scope="global") if self else None
 
+    def slug(self, npc: str | None) -> str:
+        """Midway of Madness 网站上的英雄参数（gyrocopter、legion_commander……）：数据里没有时用 npc 名去掉前缀。"""
+        h = self._hero(npc)
+        s = (h or {}).get("slug")
+        if isinstance(s, str) and _SLUG.match(s):
+            return s
+        k = hero_key(npc)
+        return k[len(HERO_PREFIX):] if k else ""
+
+    def n6(self, npc: str | None) -> int:
+        v = (self._hero(npc) or {}).get("n6")
+        return v if _int(v) and v >= 0 else 0
+
+    def builds(self, npc: str | None) -> list[dict]:
+        """该英雄的高难通关构筑（难度 6+ 优先）。旧数据没有 builds 字段、或者格式不对的条目：跳过，不报错。"""
+        raw = (self._hero(npc) or {}).get("builds")
+        if not isinstance(raw, list):
+            return []
+        return [b for b in raw if _build_ok(b)][:MAX_BUILDS]
+
+
+def builds_url(slug: str) -> str:
+    """该英雄在 Midway of Madness 上难度 6+ 的玩家构筑列表。"""
+    return BUILDS_URL.format(slug=urllib.parse.quote(slug or "", safe=""))
+
+
+def build_url(pub_id: str) -> str:
+    return BUILD_URL.format(id=urllib.parse.quote(pub_id or "", safe=""))
+
 EMPTY = MetaStats()
 
 # ---------------------------------------------------------------- 校验与版本
@@ -152,6 +188,27 @@ _GROUP_LEN = {"antiques": 5, "regulars": 5, "generic_augments": 3, "souvenirs": 
 
 def _num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+_SLUG = re.compile(r"^[a-z0-9_]{1,40}$")
+_NAME = re.compile(r"^item_[A-Za-z0-9_]{1,80}$")
+_AUG = re.compile(r"^[A-Za-z0-9_]{1,120}$")
+MAX_BUILDS = 10
+
+
+def _int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _build_ok(b) -> bool:
+    """一套高难通关构筑：{id, diff, sec, items[≤6], souvenirs[], augments[]}（ally 可选）。"""
+    if not (isinstance(b, dict) and isinstance(b.get("id"), str) and 0 < len(b["id"]) <= 64
+            and _int(b.get("diff")) and b["diff"] >= 0 and _int(b.get("sec")) and b["sec"] >= 0):
+        return False
+    items, souv, augs = b.get("items"), b.get("souvenirs", []), b.get("augments", [])
+    return (isinstance(items, list) and len(items) <= 6 and all(isinstance(x, str) and _NAME.match(x) for x in items)
+            and isinstance(souv, list) and len(souv) <= 8 and all(isinstance(x, str) and _NAME.match(x) for x in souv)
+            and isinstance(augs, list) and len(augs) <= 8 and all(isinstance(x, str) and _AUG.match(x) for x in augs))
 
 
 def _parse_time(s) -> datetime.datetime | None:
@@ -222,6 +279,14 @@ def validate(data, min_heroes: int = MIN_HEROES, min_matches: int = MIN_MATCHES)
             for name, rec in recs.items():
                 need(isinstance(rec, list) and len(rec) == size and all(_num(x) for x in rec),
                      f"{npc}.{k}.{name} 格式不对")
+        # 下面几个是 v1.6 新增的可选字段（旧数据没有，v1.5.1 的客户端会忽略）：有就要格式对
+        need("slug" not in h or (isinstance(h["slug"], str) and _SLUG.match(h["slug"])), f"{npc}.slug 不对")
+        need("n6" not in h or (isinstance(h["n6"], int) and not isinstance(h["n6"], bool) and h["n6"] >= 0),
+             f"{npc}.n6 不对")
+        if "builds" in h:
+            need(isinstance(h["builds"], list) and len(h["builds"]) <= MAX_BUILDS, f"{npc}.builds 不对")
+            for i, b in enumerate(h["builds"]):
+                need(_build_ok(b), f"{npc}.builds[{i}] 格式不对")
     g = data.get("global")
     need(isinstance(g, dict), "缺少 global")
     for k, size in _GROUP_LEN.items():

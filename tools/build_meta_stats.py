@@ -7,6 +7,7 @@
   mm_details.json       每个构筑的详情（/api/publications/<id>，含每件装备上镶嵌的强化）
 物品 / 英雄的数字 ID 从本机 Dota 2 游戏文件里读（data/gamedata.json 里记着游戏目录）；
 物品分类、商店池用 data/gamedata.json，技能强化 id 用 data/tujian.json。只用标准库。
+每位英雄的高难通关路线（难度 6+ 优先的最多 5 套构筑）用 tools/update_meta_stats.py 的 attach_builds 提炼，口径和每日云端更新一致。
 """
 from __future__ import annotations
 
@@ -163,6 +164,17 @@ def main() -> int:
     meta.update(generated=now.strftime("%Y-%m-%d"), date=now.strftime("%Y-%m-%d"),
                 generated_at=now.isoformat(timespec="seconds"))
     data = metastats.summarize(runs, builds, gd, tj, meta)
+    # 高难通关路线（heroes[npc].slug / n6 / builds）：和每日云端更新共用 tools/update_meta_stats.py 的提炼规则
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import update_meta_stats  # noqa: E402
+
+    with open(os.path.join(args.src, "mm_library.json"), encoding="utf-8") as f:
+        lib = json.load(f)
+    with open(os.path.join(args.src, "mm_details.json"), encoding="utf-8") as f:
+        det = json.load(f)
+    det.pop("_failed", None)
+    routes = update_meta_stats.attach_builds(data, lib, det, {"gamedata": gd, "tujian": tj,
+                                                              "short_to_npc": {h["id"]: h["npc"] for h in tj["heroes"]}})
     text = metastats.dumps(data)
     json.loads(text)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
@@ -170,6 +182,7 @@ def main() -> int:
     print(f"Steam {st['matches']} 局 {len(runs)} 人次，通关率 {meta['steam']['clear_rate']}%；"
           f"未知物品 ID {len(st['unknown']['items'])} 个，未知英雄 ID {len(st['unknown']['heroes'])} 个")
     print(f"社区 难度≥{HIGH} 构筑 {len(builds)} 条，英雄 {meta['community']['heroes']} 位（全部 {cm['builds']} 条）")
+    print(f"高难通关路线：{routes['heroes']} 位英雄有构筑（难度 6+ 的 {routes['heroes6']} 位），共 {routes['builds']} 套")
     print(f"写入 {args.out}（{len(text.encode('utf-8')) / 1024:.1f} KB）")
     return 0
 

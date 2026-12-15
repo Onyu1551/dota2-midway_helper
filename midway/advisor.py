@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-from . import itemsearch
+from . import itemsearch, metastats
 from .metastats import MetaStats
 
 BAG_LOCS = ("inventory", "backpack", "stash")
@@ -454,10 +454,50 @@ def _analyze_static(cat_id: int, meta_rev: int, hero_id: str, owned_key: tuple, 
                            for k, src in (("main", "souvenirs"), ("flex", "flex_souvenirs"))},
         "limited": limited,
         "inventory_into": inventory_into,
+        # 高难通关路线（Midway of Madness 难度 6+ 优先的胜利构筑），装备带拥有 / 收藏状态
+        "builds": hero_builds(cat, npc, owned, watch_set, pool_antiques) if hero else [],
     }
 
 
 _CATALOGS: dict[int, Catalog] = {}
+
+
+def augment_label(cat: Catalog, aug_id: str) -> str:
+    """强化的中文标签：英雄强化写「技能名 · 效果」，通用强化写它的中文名；图鉴里没有时退回 id。"""
+    full = aug_id if aug_id.startswith(AUGMENT_PREFIX) else AUGMENT_PREFIX + aug_id
+    if full in cat.aug_index:
+        _, a = cat.aug_index[full]
+        labels = "、".join(r["label"] for r in a.get("rows") or [] if r.get("label"))
+        ab = a.get("ability_cn") or a.get("ability") or ""
+        return f"{ab} · {labels}" if ab and labels else (ab or labels or full)
+    for g in cat.generic_augments:
+        if g.get("id") == full:
+            return g.get("cn") or full
+    return full[len(AUGMENT_PREFIX):]
+
+
+def hero_builds(cat: Catalog, npc: str | None, owned: Counter, watch_set: set, pool_antiques=()) -> list[dict]:
+    """该英雄的高难通关构筑（metastats 的 builds），每件装备带上中文名、价格、是不是古董、拥有 / 收藏状态。
+    数据里没有 builds（旧缓存）时返回 []。"""
+    out = []
+    ants = set(pool_antiques)
+    for b in cat.meta.builds(npc) if npc else []:
+        items = [{"name": n, "cn": cat.cn(n), "price": cat.price(n),
+                  "antique": cat.kind(n) == "antique" or n in ants, "owned": owned[n] > 0,
+                  "watched": n in watch_set, "known": n in cat.items} for n in b["items"]]
+        known = [x for x in items if x["known"]]
+        watched = sum(x["watched"] for x in known)
+        out.append({
+            "id": b["id"], "diff": b["diff"], "sec": b["sec"], "ally": bool(b.get("ally")),
+            "url": metastats.build_url(b["id"]),
+            "items": items,
+            "souvenirs": [{"name": n, "cn": cat.cn(n)} for n in b.get("souvenirs") or []],
+            "augments": [{"id": AUGMENT_PREFIX + a if not a.startswith(AUGMENT_PREFIX) else a, "cn": augment_label(cat, a)}
+                         for a in b.get("augments") or []],
+            "watched_count": watched, "owned_count": sum(x["owned"] for x in items),
+            "all_watched": bool(known) and watched == len(known),
+        })
+    return out
 
 
 def _ability_level_map(abilities: list[dict]) -> dict[str, int]:
@@ -541,7 +581,9 @@ def analyze(cat: Catalog, state: dict, watch: list[str] | tuple = ()) -> dict:
     return {
         "hero": {"npc": state.get("hero_name"), "id": hero["id"] if hero else None,
                  "cn": cat.hero_display(state.get("hero_name")), "level": state.get("hero_level"),
-                 "known_pool": bool(hero), "meta": cat.meta.hero(state.get("hero_name"))}
+                 "known_pool": bool(hero), "meta": cat.meta.hero(state.get("hero_name")),
+                 "builds_url": metastats.builds_url(cat.meta.slug(hero["npc"] if hero else state.get("hero_name"))),
+                 "n6": cat.meta.n6(state.get("hero_name"))}
         if state.get("hero_name") else None,
         "meta_stats_info": cat.meta.info(),
         "gold": gold,
@@ -560,4 +602,5 @@ def analyze(cat: Catalog, state: dict, watch: list[str] | tuple = ()) -> dict:
         "shop_weights": cat.shop.get("weights") or {},
         "pool_source": cat.pool_source,
         "augments": augment_advice(cat, hero, state.get("abilities", []), bag),
+        "builds": static["builds"],
     }

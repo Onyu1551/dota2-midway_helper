@@ -117,7 +117,7 @@ class LoadTest(unittest.TestCase):
 
     def test_bundled_file_is_found_and_small(self):
         self.assertEqual(paths.META_STATS_JSON, os.path.join(paths.RESOURCE_DIR, "midway", "meta_stats.json"))
-        self.assertLess(os.path.getsize(paths.META_STATS_JSON), 150 * 1024)
+        self.assertLess(os.path.getsize(paths.META_STATS_JSON), 260 * 1024)  # 含 31 位英雄各最多 5 套高难路线
         ms = metastats.load(paths.META_STATS_JSON)  # 只看内置版（本机 data/ 里可能有热更新下载的）
         self.assertTrue(ms)
         info = ms.info()
@@ -194,6 +194,73 @@ class ServerPickTest(unittest.TestCase):
 
 
 HAVE_DATA = os.path.isfile(paths.GAMEDATA_JSON) and os.path.isfile(paths.TUJIAN_JSON)
+
+
+def stats_with_builds(builds, slug="x") -> metastats.MetaStats:
+    data = metastats.summarize(toy_runs(), toy_builds(), game_rules_data(), TUJIAN, dict(META), min_picks=1,
+                               min_generic=1)
+    data["heroes"]["npc_dota_hero_x"].update(slug=slug, n6=7, builds=builds)
+    return metastats.MetaStats(json.loads(metastats.dumps(data)))
+
+
+BUILDS = [
+    {"id": "pub7", "diff": 7, "sec": 2511, "items": ["item_d", "item_apex", "item_c", "item_nope"],
+     "souvenirs": ["item_relic_a"], "augments": ["x_q_dmg", "item_stat_bonus", "unknown_aug"]},
+    {"id": "pub5", "diff": 5, "sec": 2000, "items": ["item_vambrace", "item_cloak"], "souvenirs": [], "augments": [],
+     "ally": 1},
+    {"id": "bad", "diff": "7", "sec": 1, "items": []},  # 格式不对：跳过
+]
+
+
+class BuildsTest(unittest.TestCase):
+    """高难通关路线：advisor 富化每套构筑（中文名、价格、古董、拥有 / 收藏、强化中文标签），旧缓存没有 builds 时降级为空。"""
+
+    def test_enriched_builds_and_url(self):
+        ms = stats_with_builds(BUILDS, slug="legion_commander")
+        self.assertEqual(len(ms.builds("npc_dota_hero_x_dc")), 2)
+        self.assertEqual((ms.slug("npc_dota_hero_x"), ms.n6("npc_dota_hero_x")), ("legion_commander", 7))
+        cat = advisor.Catalog(game_rules_data(), TUJIAN, ms)
+        adv = advisor.analyze(cat, state("item_d", hero="npc_dota_hero_x"), watch=["item_apex", "item_c"])
+        self.assertEqual(adv["hero"]["builds_url"],
+                         "https://midwaymadness.org/zh/builds?hero=legion_commander&difficulty=6plus")
+        self.assertEqual(adv["hero"]["n6"], 7)
+        b, b5 = adv["builds"]
+        self.assertEqual((b["id"], b["diff"], b["sec"], b["ally"]), ("pub7", 7, 2511, False))
+        self.assertEqual(b["url"], "https://midwaymadness.org/zh/publications/pub7/")
+        items = {x["name"]: x for x in b["items"]}
+        self.assertEqual(items["item_d"], {"name": "item_d", "cn": "丁古董", "price": 1000, "antique": True,
+                                           "owned": True, "watched": False, "known": True})
+        self.assertTrue(items["item_apex"]["watched"] and items["item_apex"]["antique"])
+        self.assertFalse(items["item_c"]["antique"])
+        self.assertFalse(items["item_nope"]["known"])  # 游戏数据里没有的：照常显示名字，但不算进收藏统计
+        self.assertEqual((b["watched_count"], b["owned_count"], b["all_watched"]), (2, 1, False))
+        self.assertEqual(b["souvenirs"][0]["name"], "item_relic_a")
+        self.assertEqual([a["cn"] for a in b["augments"]], ["一技能 · 伤害", "物品基础属性", "unknown_aug"])
+        self.assertEqual(b["augments"][0]["id"], QDMG)
+        self.assertTrue(b5["ally"])
+        adv = advisor.analyze(cat, state(hero="npc_dota_hero_x"), watch=["item_vambrace", "item_cloak"])
+        self.assertTrue(adv["builds"][1]["all_watched"])
+        json.dumps(adv, ensure_ascii=False)
+
+    def test_old_cache_without_builds_degrades(self):
+        ms = toy_stats()  # v1.5.1 时代的数据：没有 slug / n6 / builds
+        self.assertEqual(ms.builds("npc_dota_hero_x"), [])
+        self.assertEqual((ms.slug("npc_dota_hero_x"), ms.n6("npc_dota_hero_x")), ("x", 0))
+        adv = advisor.analyze(advisor.Catalog(game_rules_data(), TUJIAN, ms), state(hero="npc_dota_hero_x"))
+        self.assertEqual(adv["builds"], [])
+        self.assertEqual(adv["hero"]["builds_url"], "https://midwaymadness.org/zh/builds?hero=x&difficulty=6plus")
+        empty = advisor.analyze(advisor.Catalog(game_rules_data(), TUJIAN), state(hero="npc_dota_hero_x"))
+        self.assertEqual(empty["builds"], [])  # 完全没有选取率数据
+        self.assertEqual(metastats.MetaStats().builds("npc_dota_hero_x"), [])
+        nohero = advisor.analyze(advisor.Catalog(game_rules_data(), TUJIAN, ms), state("item_a"))
+        self.assertEqual(nohero["builds"], [])
+        for broken in ("oops", [1, None], {"x": 1}):  # 缓存里 builds 坏了：不报错
+            data = json.loads(json.dumps(ms.data))
+            data["heroes"]["npc_dota_hero_x"]["builds"] = broken
+            data["heroes"]["npc_dota_hero_x"]["slug"] = 5
+            m2 = metastats.MetaStats(data)
+            self.assertEqual(m2.builds("npc_dota_hero_x"), [])
+            self.assertEqual(m2.slug("npc_dota_hero_x"), "x")
 
 
 @unittest.skipUnless(HAVE_DATA, "需要 data/gamedata.json 和 data/tujian.json")

@@ -22,6 +22,9 @@
   - Midway of Madness 公开 API（/api/library、/api/publications/<id>）：先看 robots.txt，单线程、每次请求至少隔 1 秒；
     构筑详情缓存在 --mm-cache 里，每天只抓新增的构筑。站点临时不可用时用缓存，缓存也没有就沿用 --fallback 里旧的社区数据。
     迷乱奇境图鉴（miluantujian.com）的 robots.txt 写明 Disallow: /api/，这个脚本不访问它。
+高难通关路线：每位英雄从胜利构筑里提炼最多 5 套（heroes[npc].builds，难度 6+ 优先、不够补难度 5，装备高度重合的去重），
+  另附 heroes[npc].slug（网站英雄参数，界面拼 https://midwaymadness.org/zh/builds?hero=<slug>&difficulty=6plus）和 n6。
+  这些都是新增的可选字段，schema 仍是 1，v1.5.1 的客户端照常校验、忽略它们。
 生成的数据写入前严格校验（31 位英雄齐全、Steam 样本至少 500 局、schema 正确、大小合理），不通过时以非 0 退出码结束，不写输出文件。
 """
 from __future__ import annotations
@@ -63,6 +66,11 @@ WINDOW = 3000  # 往前扫描的窗口大小（seq_num）
 MIN_BYTES, MAX_BYTES = 20 * 1024, 1536 * 1024  # 输出文件大小的合理范围
 MIN_COMMUNITY = 100  # 社区难度 5+ 构筑少于这么多条时，认为这次抓取不完整，沿用旧的社区数据
 TIME_KEYS = ("generated", "generated_at", "date")  # 只差这几个字段算「没有实质变化」
+BUILDS_PER_HERO = 5  # 每位英雄最多提炼这么多套高难通关构筑
+BUILD_TOP_DIFF = 6  # 难度 6+ 优先，不够再补难度 5（HIGH）
+BUILD_MIN_ITEMS = 4  # 至少这么多件成品 / 古董才算成型的构筑
+BUILD_AUGS = 4  # 每套构筑最多列出的强化数
+SOUVENIR_PREFIX = "item_dark_carnival_relic_"
 
 EXIT_INVALID = 2  # 校验不通过
 EXIT_FETCH = 3  # Steam 数据拉不下来
@@ -525,13 +533,135 @@ def community_builds(lib: dict, det: dict, short_to_npc: dict) -> tuple[list, di
     return builds, {"builds": total, "as_of": lib.get("asOf"), "no_detail": no_detail}
 
 
+def _build_items(gamedata: dict, pool_ants: set, names) -> list[str]:
+    """主装备槽里的成品 / 古董（去掉配件、空槽和纪念品），古董在前，其余按价格从高到低（同价保持原顺序）。"""
+    items = (gamedata.get("items") or {})
+    out = []
+    for n in names:
+        if isinstance(n, str) and n not in out and metastats.item_kind(gamedata, n, pool_ants) in ("antique", "regular"):
+            out.append(n)
+    out.sort(key=lambda n: (metastats.item_kind(gamedata, n, pool_ants) != "antique",
+                            -((items.get(n) or {}).get("cost") or 0)))
+    return out[:6]
+
+
+def _player_build(p: dict, gamedata: dict, pool_ants: set, known_augs: set) -> tuple[list, list, list]:
+    """一个玩家的 (主装备, 纪念品, 前几个强化)。强化按镶嵌次数从多到少，只留图鉴里有的（邪异词缀、纪念品附带的不算）。"""
+    from collections import Counter
+
+    main, souv, augs = [], [], Counter()
+    for it in p.get("items") or []:
+        n = it.get("name")
+        if not isinstance(n, str):
+            continue
+        if it.get("souvenir") or n.startswith(SOUVENIR_PREFIX):
+            if n.startswith(SOUVENIR_PREFIX) and n not in souv:
+                souv.append(n)
+            continue
+        slot = it.get("slot")
+        if isinstance(slot, int) and 0 <= slot <= 5:
+            main.append((slot, n))
+        for a in it.get("affixes") or []:
+            s = metastats._short(str((a or {}).get("name") or ""))
+            if s in known_augs:
+                augs[s] += 1
+    items = _build_items(gamedata, pool_ants, [n for _, n in sorted(main, key=lambda x: x[0])])
+    return items, souv, [a for a, _ in augs.most_common(BUILD_AUGS)]
+
+
+def _overlaps(a: list, b: list) -> bool:
+    """装备集合高度重合：完全相同、有 5 件相同，或者件数少的那套（至少 4 件）整个包含在另一套里。"""
+    sa, sb = set(a), set(b)
+    inter = len(sa & sb)
+    return sa == sb or inter >= 5 or (inter >= BUILD_MIN_ITEMS and inter == min(len(sa), len(sb)))
+
+
+def hero_builds(lib: dict, det: dict, rules: dict, per_hero: int = BUILDS_PER_HERO) -> dict:
+    """每位英雄最多 per_hero 套高难通关构筑：{npc: {"builds": [...], "n6": 难度 6+ 的主角构筑数}}。
+    只用胜利局；难度 6+ 优先（难度高的在前，同难度用时短的在前，满 5~6 件成品的优先），不够再补难度 5；
+    同一难度段先用发布者本人（主角槽位）的构筑，不够时补同局其他玩家用这个英雄、至少 4 件成品的构筑；
+    装备高度重合的只留排在前面的一条，尽量呈现不同流派。"""
+    gd = rules["gamedata"]
+    short_to_npc = rules["short_to_npc"]
+    pool_ants = {a for p in (gd.get("pools") or {}).values() for a in p.get("antiques") or []}
+    hero_augs = {h["npc"]: {metastats._short(a["id"]) for a in h.get("augments") or []}
+                 for h in (rules.get("tujian") or {}).get("heroes") or []}
+    generic = {metastats._short(a["id"]) for a in (rules.get("tujian") or {}).get("generic_augments") or []}
+    cands: dict[str, list] = {}
+    n6: dict[str, int] = {}
+    seen_runs = set()
+    for e in (lib or {}).get("matches") or []:
+        pid = (e.get("publication") or {}).get("id")
+        d = (det or {}).get(pid) if pid else None
+        if not isinstance(d, dict) or d.get("won") is not True:
+            continue
+        diff = d.get("difficulty") if isinstance(d.get("difficulty"), int) else e.get("difficulty")
+        if not isinstance(diff, int) or isinstance(diff, bool) or diff < HIGH:
+            continue
+        sec = d.get("seconds") if isinstance(d.get("seconds"), int) else e.get("seconds")
+        sec = sec if isinstance(sec, int) and not isinstance(sec, bool) and sec > 0 else 0
+        slot = d.get("slot", (e.get("build") or {}).get("slot"))
+        for p in d.get("players") or []:
+            if not isinstance(p, dict):
+                continue
+            npc = short_to_npc.get(p.get("hero"))
+            if not npc:
+                continue
+            main = p.get("slot") == slot
+            if main and diff >= BUILD_TOP_DIFF:
+                n6[npc] = n6.get(npc, 0) + 1
+            # 同一局可能被不同玩家各自发布：同一局同一个槽位只算一次
+            run = (e.get("endedAt"), d.get("seconds"), p.get("slot"), npc)
+            if run in seen_runs:
+                continue
+            seen_runs.add(run)
+            items, souv, augs = _player_build(p, gd, pool_ants, hero_augs.get(npc, set()) | generic)
+            if len(items) < BUILD_MIN_ITEMS:
+                continue
+            b = {"id": pid, "diff": diff, "sec": sec, "items": items, "souvenirs": souv, "augments": augs}
+            if not main:
+                b["ally"] = 1  # 不是发布者本人，是同局队友用这个英雄的构筑
+            cands.setdefault(npc, []).append(b)
+    out = {}
+    for npc in sorted(set(cands) | set(n6)):
+        def key(b):
+            return (b["diff"] < BUILD_TOP_DIFF, "ally" in b, -b["diff"], len(b["items"]) < 5, b["sec"] or 10 ** 6, b["id"])
+
+        picked: list = []
+        for b in sorted(cands.get(npc, []), key=key):
+            if len(picked) >= per_hero:
+                break
+            if not any(_overlaps(b["items"], x["items"]) for x in picked):
+                picked.append(b)
+        picked.sort(key=lambda b: (-b["diff"], b["sec"] or 10 ** 6))
+        out[npc] = {"builds": picked, "n6": n6.get(npc, 0)}
+    return out
+
+
+def attach_builds(data: dict, lib: dict | None, det: dict, rules: dict) -> dict:
+    """给每个英雄加上 slug（Midway of Madness 的英雄参数）、n6 和 builds（都是新增的可选字段，v1.5.1 的客户端会忽略）。
+    返回统计：{"heroes": 有构筑的英雄数, "heroes6": 有难度 6+ 构筑的英雄数, "builds": 构筑总数}。"""
+    npc_to_short = {v: k for k, v in rules["short_to_npc"].items()}
+    found = hero_builds(lib, det, rules) if lib else {}
+    for npc, h in data["heroes"].items():
+        h["slug"] = npc_to_short.get(npc) or npc[len(metastats.HERO_PREFIX):]
+        f = found.get(npc) or {}
+        h["n6"] = f.get("n6", 0)
+        h["builds"] = f.get("builds") or []
+    hs = [h["builds"] for h in data["heroes"].values()]
+    return {"heroes": sum(1 for b in hs if b), "heroes6": sum(1 for b in hs if any(x["diff"] >= BUILD_TOP_DIFF for x in b)),
+            "builds": sum(len(b) for b in hs)}
+
+
 def merge_community(data: dict, old: dict) -> None:
-    """社区数据这次拿不到：把旧文件里的社区部分（每个英雄的 n5 / 纪念品 / 强化，全局的通用强化和纪念品）搬过来。"""
+    """社区数据这次拿不到：把旧文件里的社区部分（每个英雄的 n5 / 纪念品 / 强化 / 高难构筑，全局的通用强化和纪念品）搬过来。"""
     for npc, h in data["heroes"].items():
         o = (old.get("heroes") or {}).get(npc) or {}
         h["n5"] = o.get("n5", 0)
         h["souvenirs"] = o.get("souvenirs") or {}
         h["augments"] = o.get("augments") or {}
+        h["n6"] = o.get("n6", 0) if isinstance(o.get("n6"), int) else 0
+        h["builds"] = o.get("builds") if isinstance(o.get("builds"), list) else []
     for k in ("generic_augments", "souvenirs"):
         data["global"][k] = (old.get("global") or {}).get(k) or {}
     cm = dict((old.get("meta") or {}).get("community") or {})
@@ -567,8 +697,16 @@ def build(matches: list, lib: dict | None, det: dict, rules: dict, now: datetime
     }
     data = metastats.summarize(runs, builds, rules["gamedata"], rules["tujian"], meta)
     if use_old:
+        attach_builds(data, None, {}, rules)  # 先补 slug；n6 / builds 下面用旧文件的
         merge_community(data, fallback)
-    report = {"steam": st, "players": len(runs), "community": dict(cm, used=len(builds), fallback=use_old)}
+        hs = [h.get("builds") or [] for h in data["heroes"].values()]
+        bstat = {"heroes": sum(1 for b in hs if b),
+                 "heroes6": sum(1 for b in hs if any(x.get("diff", 0) >= BUILD_TOP_DIFF for x in b)),
+                 "builds": sum(len(b) for b in hs)}
+    else:
+        bstat = attach_builds(data, lib, det, rules)
+    report = {"steam": st, "players": len(runs), "community": dict(cm, used=len(builds), fallback=use_old),
+              "routes": bstat}
     return data, report
 
 
@@ -578,6 +716,9 @@ def check(data: dict, rules: dict, min_matches: int = metastats.MIN_MATCHES) -> 
     missing = [h for h in rules["heroes"] if h not in data["heroes"]]
     if missing:
         raise ValueError(f"缺少英雄：{', '.join(missing)}")
+    no_slug = [h for h in rules["heroes"] if not data["heroes"][h].get("slug")]
+    if no_slug:
+        raise ValueError(f"这些英雄没有 slug：{', '.join(no_slug)}")
     text = metastats.dumps(data)
     if json.loads(text) != json.loads(json.dumps(data)):
         raise ValueError("写出的 JSON 读回来和原数据不一致")
@@ -616,10 +757,13 @@ def diff(a, b, path: str = "", out: list | None = None, limit: int = 20) -> list
 def describe(data: dict, report: dict) -> str:
     st, cm = data["meta"]["steam"], data["meta"]["community"]
     unk = report["steam"]["unknown"]
+    rt = report.get("routes") or {}
     return (f"Steam {st['matches']:,} 局 {st['players']:,} 人次，通关率 {st['clear_rate']}%（{st['from']} ~ {st['to']}）；"
             f"未知物品 ID {len(unk['items'])} 个，未知英雄 ID {len(unk['heroes'])} 个\n"
             f"社区 难度≥{HIGH} 构筑 {cm['builds']:,} 条，英雄 {cm['heroes']} 位（全部 {cm['all_builds']:,} 条，{cm['as_of']}）"
-            + ("，沿用旧的社区数据" if report["community"]["fallback"] else ""))
+            + ("，沿用旧的社区数据" if report["community"]["fallback"] else "")
+            + f"\n高难通关路线：{len(data['heroes'])} 位英雄里 {rt.get('heroes', 0)} 位有构筑（难度 {BUILD_TOP_DIFF}+ 的 "
+              f"{rt.get('heroes6', 0)} 位），共 {rt.get('builds', 0)} 套")
 
 
 # ---------------------------------------------------------------- 命令行

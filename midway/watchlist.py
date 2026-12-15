@@ -66,3 +66,26 @@ class Watchlist:
                 self.log(f"保存关注列表失败：{e}")
                 return False
         return True
+
+    def set_many(self, hero: str, items: list[str], replace: bool = False) -> bool:
+        """一次收藏一整套装备（按给的顺序排在最前面）。replace=True：把这个英雄原来的收藏换成这套；
+        否则只把还没收藏的加进去。超出每个英雄的上限时挤掉最早收藏的。参数不合法或保存失败返回 False。"""
+        if not (isinstance(hero, str) and _HERO.match(hero) and isinstance(items, list)
+                and all(isinstance(x, str) and _ITEM.match(x) for x in items)):
+            return False
+        items = list(dict.fromkeys(items))
+        with self.lock:
+            old = self.heroes.get(hero, [])
+            # 替换：就是这套；追加：已经收藏的保持原来的位置，新加的排在最前面
+            lst = items if replace else [x for x in items if x not in old] + old
+            lst = lst[:MAX_PER_HERO]
+            if lst:
+                self.heroes[hero] = lst
+            else:
+                self.heroes.pop(hero, None)
+            try:
+                self._save()
+            except OSError as e:
+                self.log(f"保存关注列表失败：{e}")
+                return False
+        return True

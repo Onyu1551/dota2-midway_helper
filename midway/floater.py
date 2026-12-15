@@ -50,6 +50,9 @@ MAX_PANEL_RATIO = 0.78  # 面板最高占屏幕工作区的比例，超出部分
 FONT_PT = {"body": 11, "bold": 11, "head": 12, "num": 16, "char": 15, "tiny": 8, "tile": 7.5}
 # 「商店选装」图标墙（仿 Dota 2 商店）：每格是 88×64 原版图标等比缩到 58×42，格间距 5，组标题行高 20（逻辑像素）
 TILE_W, TILE_H, TILE_GAP, GRID_HEAD_H = 58, 42, 5, 20
+# 「高难路线」折叠区：每套一行 [难7] 时长 + 一排小图标（88×64 等比缩到 40×29）+ 右侧「全收藏」按钮
+ROUTE_W, ROUTE_H, ROUTE_GAP, ROUTE_MAX = 40, 29, 3, 3
+ROUTE_DIFF = {True: ("#1b1408", "#e7bd5f"), False: ("#cfe6fb", "#1d3550")}  # 难 6+ 暖金底，难 5 冰蓝底：(字, 底)
 HOT_PCT = 20  # 选取率角标：≥20% 用亮金字
 TILE_LINE = {"antique": "#5e4a24", "item": "#343c4e"}  # 未收藏时的细边：古董古铜金、成品冷灰
 TILE_FOOT = "#a3803c"  # 古董格子底边的古铜金细条
@@ -187,6 +190,29 @@ def shop_grid(adv: dict) -> dict | None:
 def grid_columns(avail: int, tile_w: int, gap: int) -> int:
     """可用宽度 avail 里每行放得下几个格子（至少 1 个）。"""
     return max(1, (int(avail) + gap) // (tile_w + gap))
+
+
+def build_time(sec) -> str:
+    """通关时长：2511 → 41分51秒。"""
+    if not isinstance(sec, int) or sec <= 0:
+        return ""
+    return f"{sec // 60}分{sec % 60:02d}秒"
+
+
+def route_rows(adv: dict, limit: int = ROUTE_MAX) -> list[dict]:
+    """「高难路线」折叠区的数据：当前英雄前 limit 套高难通关构筑（advisor 的 builds，难度 6+ 优先）。纯函数，便于测试。"""
+    if not adv.get("hero"):
+        return []
+    rows = []
+    for b in (adv.get("builds") or [])[:limit]:
+        items = [{"name": x["name"], "cn": x.get("cn") or x["name"], "watched": bool(x.get("watched")),
+                  "owned": bool(x.get("owned")), "antique": bool(x.get("antique")), "known": bool(x.get("known", True))}
+                 for x in b.get("items") or []]
+        known = [x["name"] for x in items if x["known"]]
+        rows.append({"id": b.get("id"), "diff": b.get("diff") or 0, "hi": (b.get("diff") or 0) >= 6,
+                     "time": build_time(b.get("sec")), "items": items, "names": known,
+                     "all_watched": bool(known) and all(x["watched"] for x in items if x["known"])})
+    return rows
 
 
 def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5, max_watch: int = 5) -> dict:
@@ -358,6 +384,8 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
         # 商店选装图标墙；opening：刚开局（没关注、也没有能合成 / 能推进的东西），面板默认展开图标墙
         "grid": grid,
         "opening": bool(grid) and not (watch or craft_all or ready_all or near or shop),
+        # 高难通关路线（默认收起的折叠区，紧跟在商店选装后面）
+        "routes": route_rows(adv) if hero else [],
     }
 
 
@@ -741,6 +769,11 @@ class Floater:
         self._search_prev_fg = None
         self._grid_shown: dict | None = None
         self._search_scale = None
+        # 「高难路线」折叠区（默认收起）：展开时嵌一块画布，每次重画面板都重建（里面没有输入框）
+        self._routes_open = False
+        self.route_cv: tk.Canvas | None = None
+        self._route_hits: list[dict] = []
+        self._route_hover: int | None = None
         self._init_fonts()
         self._build_icon()
         self._build_panel()
@@ -888,6 +921,11 @@ class Floater:
         t.tag_bind("grid_toggle", "<ButtonRelease-1>", lambda e: self.toggle_grid())
         t.tag_bind("grid_toggle", "<Enter>", lambda e: t.configure(cursor="hand2"))
         t.tag_bind("grid_toggle", "<Leave>", lambda e: t.configure(cursor="arrow"))
+        # 「高难路线」折叠头：同样的暗金字，点一下展开 / 收起
+        t.tag_configure("route_head", font=self.f_bold, foreground=C["note_fg"])
+        t.tag_bind("route_toggle", "<ButtonRelease-1>", lambda e: self.toggle_routes())
+        t.tag_bind("route_toggle", "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind("route_toggle", "<Leave>", lambda e: t.configure(cursor="arrow"))
         self._layout_panel()
         for seq in ("<Button-1>", "<B1-Motion>", "<Double-1>", "<Triple-1>"):
             t.bind(seq, lambda e: "break")  # 只读展示，禁止选中文字
@@ -922,6 +960,7 @@ class Floater:
         for tag in ("h_ok", "h_warn", "h_info", "h_aug", "h_star"):
             t.tag_configure(tag, spacing1=px(9), spacing3=px(1))
         t.tag_configure("grid_head", spacing1=px(5), spacing3=px(3))
+        t.tag_configure("route_head", spacing1=px(5), spacing3=px(3))
         self._layout_adjust()
         self._layout_search()
 
@@ -1245,7 +1284,9 @@ class Floater:
         t = self.txt
         top = t.yview()[0]  # 刷新内容（比如点图标收藏）后滚动位置不跳回顶部
         t.configure(state="normal")
+        self._drop_route_cv()  # 高难路线画布每次重建（下面删文字时它也会被删掉）
         grid = v.get("grid")
+        routes = v.get("routes") or []
         opened = bool(grid) and self.grid_open()
         # 图标墙展开着、搜索栏已经嵌在文字区里：只删它前后的文字再重新写，搜索栏和画布原地保留
         # （删掉嵌入的控件 Tk 会把它销毁，重建输入框会打断正在进行的中文输入、丢掉光标）
@@ -1264,13 +1305,19 @@ class Floater:
             self._drop_grid_box()
             pos = "end"
         blocks: list = list(v["lines"])
-        if grid:  # 图标墙放在顶部提示行（穿透、连接提示）下面、正文上面
+        if grid or routes:  # 图标墙和高难路线放在顶部提示行（穿透、连接提示）下面、正文上面
             n_notes = 0
             while n_notes < len(blocks) and blocks[n_notes] and blocks[n_notes][0][1] == "note":
                 n_notes += 1
-            blocks.insert(n_notes, None)
+            blocks[n_notes:n_notes] = ([None] if grid else []) + (["routes"] if routes else [])
         for i, line in enumerate(blocks):
             last = i == len(blocks) - 1
+            if line == "routes":
+                self._insert_routes(t, routes)
+                pos = "end"
+                if not last:
+                    t.insert("end", "\n")
+                continue
             if line is None:
                 self._insert_grid(t, grid, pos, opened, keep)
                 pos = "end"
@@ -1652,6 +1699,182 @@ class Floater:
         self.txt.yview_scroll(-1 if e.delta > 0 else 1, "units")
         return "break"
 
+    # ---------------------------------------------------------------- 高难路线（折叠区）
+    def routes_open(self) -> bool:
+        v = self._view
+        return bool(v and v.get("routes")) and self._routes_open
+
+    def toggle_routes(self, on: bool | None = None):
+        """点「高难路线」折叠头：展开 / 收起（默认收起，不占正文空间）。"""
+        self._routes_open = (not self._routes_open) if on is None else bool(on)
+        self._hide_tip()
+        if self.panel_open and self._visible():
+            self._render_panel()
+
+    def _drop_route_cv(self):
+        cv = self.route_cv
+        self.route_cv, self._route_hits, self._route_hover = None, [], None
+        try:
+            if cv is not None and cv.winfo_exists():
+                cv.destroy()
+        except tk.TclError:
+            pass
+
+    def _insert_routes(self, t: tk.Text, rows: list):
+        opened = self._routes_open
+        head = "▾ 高难路线（难6+，点图标收藏，「全收藏」一键加入关注）" if opened else "▸ 高难路线（难6+）"
+        t.insert("end", head, ("route_head", "route_toggle"))
+        if not opened:
+            t.insert("end", f"  {len(rows)} 套", ("dim", "route_toggle"))
+            return
+        t.insert("end", "\n")
+        cv = self.route_cv = tk.Canvas(t, width=self._grid_avail(), height=10, bg=C["bg"], highlightthickness=0, bd=0,
+                                       cursor="hand2", takefocus=0)
+        cv.bind("<Motion>", self._route_motion)
+        cv.bind("<Leave>", self._route_leave)
+        cv.bind("<ButtonRelease-1>", self._route_click)
+        cv.bind("<MouseWheel>", self._grid_wheel)
+        cv.bind("<Control-MouseWheel>", self._wheel_scale)
+        self._draw_routes(rows)
+        t.window_create("end", window=cv, align="top")
+
+    def _draw_routes(self, rows: list):
+        """每套一行：[难7] 时长 + 一排小图标（收藏亮金框 ★、已拥有翡翠绿框、古董古铜金底边）+ 右侧「全收藏」小按钮；
+        宽度不够时图标换到下一行。尺寸全部随悬浮窗大小缩放。"""
+        cv, px = self.route_cv, self.px
+        tw, th, gap = px(ROUTE_W), px(ROUTE_H), max(1, px(ROUTE_GAP))
+        avail = self._grid_avail()
+        fb, ft = self.f_tile, self.f_tiny
+        lh = max(fb.metrics("linespace"), ft.metrics("linespace"))
+        badge_w = fb.measure("难00") + px(8)
+        time_w = ft.measure("00分00秒")
+        btn_h = max(lh + px(4), px(18))
+        hits: list[dict] = []
+        y = 0
+        for ri, r in enumerate(rows):
+            label = "已收藏" if r["all_watched"] else "全收藏"
+            btn_w = ft.measure("全收藏") + px(14)
+            icons_w = len(r["items"]) * (tw + gap) - gap if r["items"] else 0
+            x_icons = badge_w + px(5) + time_w + px(6)
+            bx1 = avail - 1
+            bx0 = bx1 - btn_w
+            wrap = x_icons + icons_w + px(6) > bx0
+            row_h = (btn_h + px(4) + th) if wrap else max(th, btn_h)
+            mid = y + (btn_h / 2 if wrap else row_h / 2)
+            fg, bg = ROUTE_DIFF[r["hi"]]
+            bh = lh + px(2)
+            cv.create_rectangle(0, mid - bh / 2, badge_w, mid + bh / 2, fill=bg, outline="")
+            cv.create_text(badge_w / 2, mid, text=f"难{r['diff']}", fill=fg, font=fb)
+            cv.create_text(badge_w + px(5), mid, text=r["time"], anchor="w", fill=C["dim"], font=ft)
+            done = r["all_watched"]
+            rect = cv.create_rectangle(bx0, mid - btn_h / 2, bx1, mid + btn_h / 2,
+                                       fill=C["btn"], outline=C["line"] if done else C["btn_on_line"])
+            cv.create_text((bx0 + bx1) / 2, mid, text=label, font=ft, fill=C["dim"] if done else C["note_fg"])
+            hits.append({"kind": "batch", "row": ri, "rect": (bx0, mid - btn_h / 2, bx1, mid + btn_h / 2),
+                         "border": rect, "color": C["line"] if done else C["btn_on_line"], "done": done})
+            iy = (y + btn_h + px(4)) if wrap else (y + (row_h - th) / 2)
+            ix = 0 if wrap else x_icons
+            for i, it in enumerate(r["items"]):
+                X, Y = ix + i * (tw + gap), iy
+                hits.append(self._draw_route_icon(cv, it, X, Y, tw, th, ri))
+            y += row_h + (px(7) if ri < len(rows) - 1 else px(3))
+        cv.configure(width=avail, height=max(1, int(y)))
+        self._route_hits, self._route_hover = hits, None
+
+    def _draw_route_icon(self, cv: tk.Canvas, it: dict, X, Y, tw: int, th: int, row: int) -> dict:
+        px = self.px
+        cv.create_rectangle(X, Y, X + tw, Y + th, fill=C["icon"], outline="")
+        img = self._image(it["name"], ROUTE_H)
+        if img is not None:
+            cv.create_image(X + tw / 2, Y + th / 2, image=img)
+        else:
+            cv.create_text(X + tw / 2, Y + th / 2, text=it["cn"][:3], fill=C["text"], font=self.f_tiny, width=tw - 2)
+        if it["owned"]:
+            cv.create_rectangle(X, Y, X + tw, Y + th, fill="#000000", outline="", stipple="gray25")
+        kind = "antique" if it["antique"] else "item"
+        if kind == "antique" and not it["watched"] and not it["owned"]:
+            fh = max(1, px(1.5))
+            cv.create_rectangle(X, Y + th - fh, X + tw, Y + th, fill=TILE_FOOT, outline="")
+        if it["watched"]:
+            color, width = C["gold"], max(2, px(2))
+        elif it["owned"]:
+            color, width = C["ok"], max(2, px(1.5))
+        else:
+            color, width = TILE_LINE[kind], max(1, px(1))
+        o = width / 2
+        border = cv.create_rectangle(X + o, Y + o, X + tw - o, Y + th - o, outline=color, width=width)
+        if it["watched"]:
+            cv.create_text(X + tw - width - px(1), Y + width, text="★", anchor="ne", fill=C["gold"], font=self.f_tiny)
+        if it["owned"]:
+            cv.create_text(X + width + px(1), Y + width, text="✓", anchor="nw", fill=C["ok"], font=self.f_tiny)
+        return {"kind": "item", "row": row, "name": it["name"], "known": it["known"], "rect": (X, Y, X + tw, Y + th),
+                "border": border, "color": color, "watched": it["watched"], "owned": it["owned"], "tile_kind": kind}
+
+    def _route_hit(self, x: float, y: float) -> int | None:
+        for i, h in enumerate(self._route_hits):
+            x0, y0, x1, y1 = h["rect"]
+            if x0 <= x < x1 and y0 <= y < y1:
+                return i
+        return None
+
+    def _set_route_hover(self, i: int | None):
+        if i == self._route_hover or self.route_cv is None:
+            return
+        for j, bright in ((self._route_hover, False), (i, True)):
+            if j is None or j >= len(self._route_hits):
+                continue
+            h = self._route_hits[j]
+            color = h["color"]
+            if bright:
+                if h["kind"] == "batch":
+                    color = C["gold"] if not h["done"] else C["line"]
+                else:
+                    color = C["note_fg"] if h["watched"] else ("#9bf0c6" if h["owned"] else TILE_HOVER[h["tile_kind"]])
+            self.route_cv.itemconfigure(h["border"], outline=color)
+        self._route_hover = i
+
+    def _route_motion(self, e):
+        i = self._route_hit(e.x, e.y)
+        self._set_route_hover(i)
+        h = self._route_hits[i] if i is not None else None
+        if not h or h["kind"] != "item":
+            self._tip_leave()
+            return
+        if self._tip_hide_job:
+            self.root.after_cancel(self._tip_hide_job)
+            self._tip_hide_job = None
+        if h["name"] != self._tip_item:
+            self._render_tip(h["name"])
+        self._place_tip(e.y_root)
+
+    def _route_leave(self, _e=None):
+        self._set_route_hover(None)
+        self._tip_leave()
+
+    def _route_click(self, e):
+        i = self._route_hit(e.x, e.y)
+        if i is None:
+            return "break"
+        h = self._route_hits[i]
+        if h["kind"] == "batch":
+            if not h["done"]:
+                self.apply_route(h["row"])
+        elif h["known"]:
+            self._toggle_watch_name(h["name"])
+        return "break"
+
+    def apply_route(self, row: int) -> dict | None:
+        """「全收藏」：把这套里还没收藏的装备一次加入关注（app.apply_watch_batch，和详情页共用），
+        关注区、商店里的金框马上跟着变。面板不抢焦点，游戏照常接收键盘。"""
+        rows = (self._view or {}).get("routes") or []
+        fn = getattr(self.app, "apply_watch_batch", None)
+        if not fn or not (0 <= row < len(rows)) or not rows[row]["names"]:
+            return None
+        res = fn(None, list(rows[row]["names"]), False)
+        if res and res.get("ok"):
+            self.refresh(force=True)
+        return res
+
     # ---------------------------------------------------------------- 图标与数值卡片
     def _image(self, name: str, height: int):
         """面板/卡片里用的物品图标（按 DPI 缩放到指定高度），拿不到时返回 None。"""
@@ -1706,6 +1929,14 @@ class Floater:
                 i = self._grid_hit(gx, gy)
                 self._set_grid_hover(i)
                 name = self._grid_tiles[i]["name"] if i is not None else None
+        rc = self.route_cv
+        if name is None and self.panel_open and rc is not None and rc.winfo_exists() and rc.winfo_ismapped():
+            gx, gy = px - rc.winfo_rootx(), py - rc.winfo_rooty()
+            if 0 <= gx < rc.winfo_width() and 0 <= gy < rc.winfo_height():
+                i = self._route_hit(gx, gy)
+                self._set_route_hover(i)
+                h = self._route_hits[i] if i is not None else None
+                name = h["name"] if h and h["kind"] == "item" else None
         t = self.txt
         x, y = px - t.winfo_rootx(), py - t.winfo_rooty()
         inside = 0 <= x < t.winfo_width() and 0 <= y < t.winfo_height()
@@ -1765,7 +1996,7 @@ class Floater:
         if line:
             t.insert("end", "\n" + line, ("t_pick", "t_gap"))
         if getattr(self.app, "watchlist", None) is not None:
-            t.insert("end", "\n左键商店选装里的图标、右键物品名：加入 / 取消收藏", ("t_hint", "t_gap"))
+            t.insert("end", "\n左键商店选装、高难路线里的图标，右键物品名：加入 / 取消收藏", ("t_hint", "t_gap"))
         t.configure(state="disabled")
         self._tip_item = name
         self._fit_tip()

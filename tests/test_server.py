@@ -331,6 +331,52 @@ class WatchSettingsServerTest(unittest.TestCase):
         finally:
             post(self.base + "/api/manual", {"enabled": False})
 
+    def test_watch_batch_endpoint(self):
+        post(self.base + "/api/manual", {"enabled": True, "hero": "hero_x", "items": ["item_a"]})
+        try:
+            post(self.base + "/api/watch", {"hero": "hero_x", "item": "item_d", "value": True})
+            # 追加：只加还没收藏的，不认识的物品跳过；返回最新的建议（关注区、商店池已经跟着变）
+            _, body = post(self.base + "/api/watch-batch",
+                           {"hero": "hero_x", "items": ["item_vambrace", "item_d", "item_nope", "item_apex"]})
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["watch"], ["item_vambrace", "item_apex", "item_d"])
+            self.assertEqual(body["added"], ["item_vambrace", "item_apex"])
+            self.assertEqual([e["name"] for e in body["state"]["watch"]], body["watch"])
+            self.assertTrue(next(p for p in body["state"]["pool_antiques"] if p["name"] == "item_apex")["watched"])
+            # 替换：当前英雄的收藏换成这套；不给 hero 时用当前英雄
+            _, body = post(self.base + "/api/watch-batch", {"items": ["item_c", "item_d"], "replace": True})
+            self.assertEqual(body["watch"], ["item_c", "item_d"])
+            self.assertEqual([e["name"] for e in self.advice()["watch"]], ["item_c", "item_d"])
+            for bad in ({"hero": "hero_x", "items": ["item_nope"]}, {"hero": "hero_x", "items": "item_d"},
+                        {"hero": "nobody", "items": ["item_d"]}):
+                self.assertFalse(post(self.base + "/api/watch-batch", bad)[1]["ok"], bad)
+            self.assertEqual(self.app.watchlist.get("hero_x"), ["item_c", "item_d"])  # 失败的请求不改收藏
+            # 非本机：403，收藏不变
+            handler = self.httpd.RequestHandlerClass
+            with mock.patch.object(handler, "_is_local", lambda self: False):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    post(self.base + "/api/watch-batch", {"hero": "hero_x", "items": ["item_apex"], "replace": True})
+            self.assertEqual(cm.exception.code, 403)
+            self.assertEqual(self.app.watchlist.get("hero_x"), ["item_c", "item_d"])
+            # 不是 JSON 请求头：415
+            req = urllib.request.Request(self.base + "/api/watch-batch", method="POST", data=b'{"items":["item_d"]}',
+                                         headers={"Content-Type": "text/plain"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(cm.exception.code, 415)
+            # App 直接调用（悬浮面板「全收藏」）：通知商店读屏
+            seen = []
+            self.app.shop_watch = mock.Mock(update=lambda adv: seen.append([e["name"] for e in adv["watch"]]))
+            try:
+                res = self.app.apply_watch_batch(None, ["item_apex"])
+            finally:
+                self.app.shop_watch = None
+            self.assertTrue(res["ok"])
+            self.assertEqual(seen, [["item_apex", "item_c", "item_d"]])
+        finally:
+            self.app.watchlist.set_many("hero_x", [], replace=True)
+            post(self.base + "/api/manual", {"enabled": False})
+
     def test_settings_endpoint(self):
         _, body = post(self.base + "/api/settings", {"only_with_dota": True})
         # 商店画框、纪念品选取率角标、商店装备选取率角标默认打开；测试里没有读屏线程，所以标为不可用（详情页不显示这几个开关）

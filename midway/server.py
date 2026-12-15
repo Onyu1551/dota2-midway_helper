@@ -249,6 +249,38 @@ class App:
         self.broadcast()
         return {"ok": True, "watch": self.watchlist.get(hero["id"])}
 
+    def apply_watch_batch(self, hero: str | None, items, replace: bool = False) -> dict:
+        """一键收藏一整套装备（高难通关路线的「全加收藏」「仅看这套」，悬浮面板的「全收藏」）。
+        hero：英雄 id / npc，不给时用当前英雄；items：物品名列表，不认识的跳过（最多 6 件）；
+        replace=False：只追加还没收藏的；replace=True：把这个英雄的收藏换成这套。
+        保存后刷新建议、悬浮面板和详情页，并马上把新的关注交给商店读屏（游戏商店里的金框跟着变）。"""
+        if not self.watchlist:
+            return {"ok": False, "error": "关注功能不可用"}
+        if not hero:
+            _, state = self._current_state()
+            hero = state.get("hero_name")
+        h = self.cat.hero(str(hero)) if hero else None
+        if not h:
+            return {"ok": False, "error": "先进入游戏或在手动模式里选英雄"}
+        raw = items if isinstance(items, (list, tuple)) else []
+        names = list(dict.fromkeys(x for x in raw if isinstance(x, str) and x in self.cat.items))[:6]
+        if not names:
+            return {"ok": False, "error": "这套构筑里没有能收藏的装备"}
+        before = set(self.watchlist.get(h["id"]))
+        if not self.watchlist.set_many(h["id"], names, replace=bool(replace)):
+            return {"ok": False, "error": "保存失败"}
+        watch = self.watchlist.get(h["id"])
+        with self.lock:
+            self.version += 1
+        if self.shop_watch is not None:
+            try:
+                self.shop_watch.update(self.advice())
+            except Exception as e:  # noqa: BLE001 - 读屏刷新出错不影响收藏本身
+                self.log(f"刷新商店读屏出错：{e!r}")
+        self.broadcast()
+        return {"ok": True, "hero": h["id"], "watch": watch, "added": [x for x in names if x not in before],
+                "replace": bool(replace)}
+
     def toggle_watch(self, item: str) -> bool | None:
         """悬浮面板右键物品名时调用：切换当前英雄对它的关注。返回切换后的状态，没有英雄时返回 None。"""
         _, state = self._current_state()
@@ -565,7 +597,28 @@ def make_handler(app: App):
                     return self._json({"ok": False, "error": "only local", "message": "只能在运行助手的电脑上更新"}, 403)
                 self._body(MAX_API_BODY)  # 读掉请求体（可以是空的 {}）
                 return self._json(app.update_stats())
+            if path == "/api/watch-batch":  # 一键收藏一整套：改写整份关注列表，只允许本机
+                data = self._local_post()
+                if data is None:
+                    return None
+                res = app.apply_watch_batch(data.get("hero"), data.get("items"), bool(data.get("replace")))
+                if res.get("ok"):
+                    res["state"] = app.advice()
+                return self._json(res)
             return self._json({"error": "not found"}, 404)
+
+        def _local_post(self) -> dict | None:
+            """本机受保护的 POST 接口：Host 和 Content-Type 前面已经查过，这里再要求请求来自本机、请求体是 JSON 对象。
+            不合格时直接回 403 / 400 并返回 None。"""
+            if not self._is_local():
+                self.close_connection = True  # 请求体没读，不再复用这个连接
+                self._json({"ok": False, "error": "only local", "message": "只能在运行助手的电脑上操作"}, 403)
+                return None
+            data = self._body(MAX_API_BODY)
+            if not isinstance(data, dict):
+                self._json({"ok": False, "error": "bad request"}, 400)
+                return None
+            return data
 
         def do_GET(self):
             url = urlparse(self.path)

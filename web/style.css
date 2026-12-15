@@ -281,6 +281,60 @@ button.ps-clear { flex: none; width: 24px; height: 24px; padding: 0; border: 0; 
   color: var(--dim); font-size: 17px; line-height: 22px; }
 button.ps-clear:hover { color: #f4d586; background: rgba(231, 189, 95, .10); }
 
+/* ---------- 高难通关路线：每套构筑一张暗色子卡 ---------- */
+.card.route { --accent: #b48a3c; }
+.card h2 .ext-link { margin-left: auto; align-self: center; font-size: 11px; font-weight: 400; line-height: 18px; padding: 0 8px;
+  border-radius: 999px; color: #cfae62; text-decoration: none; border: 1px solid rgba(231, 189, 95, .24);
+  background: rgba(231, 189, 95, .05); white-space: nowrap; transition: var(--ease); }
+.card h2 .ext-link:hover { color: #f4d586; border-color: var(--gold-edge); background: var(--gold-soft); }
+.card h2 .ext-link[hidden] { display: none; }
+.build { margin-top: 8px; padding: 8px 9px 7px; border-radius: 9px; min-width: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .025), rgba(255, 255, 255, 0) 40px), #0f131c;
+  border: 1px solid var(--line-solid); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .03); }
+.build:first-child { margin-top: 4px; }
+.build.hi { border-color: rgba(231, 189, 95, .20); }
+.b-head { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 7px; min-width: 0; }
+.diff { flex: none; font-size: 11px; font-weight: 700; line-height: 18px; padding: 0 7px; border-radius: 5px; letter-spacing: .5px; }
+.diff.hi { color: #1b1408; background: linear-gradient(180deg, #f4d586, #d8a648); box-shadow: 0 0 8px rgba(231, 189, 95, .35); }
+.diff.mid { color: #cfe6fb; background: rgba(108, 184, 246, .16); border: 1px solid rgba(108, 184, 246, .38); line-height: 16px; }
+.b-time { color: #cfd6e4; font-size: 12px; white-space: nowrap; }
+.b-ally { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; color: var(--dim); border: 1px dashed #3a4357; }
+.b-src { font-size: 11px; color: #7f889b; text-decoration: none; white-space: nowrap; }
+.b-src:hover { color: var(--info); }
+.b-acts { margin-left: auto; display: inline-flex; gap: 5px; flex-wrap: wrap; }
+button.b-btn { padding: 0 9px; height: 22px; font-size: 12px; line-height: 20px; border-radius: 6px; white-space: nowrap; color: var(--dim); }
+button.b-btn.add { color: #f4d586; border-color: rgba(231, 189, 95, .40); background: rgba(231, 189, 95, .08); }
+button.b-btn.add:hover { background: rgba(231, 189, 95, .18); border-color: var(--gold-edge); box-shadow: 0 0 8px rgba(231, 189, 95, .2); }
+button.b-btn.only:hover { color: var(--text); }
+button.b-btn.done { color: #8fbfa6; border-color: rgba(79, 209, 152, .22); background: rgba(79, 209, 152, .05); cursor: default; }
+button.b-btn:disabled { opacity: 1; }
+.b-items { display: grid; grid-template-columns: repeat(6, minmax(0, 64px)); gap: 5px; margin: 7px 0 2px; }
+button.b-ico, button.b-ico:hover, button.b-ico:active { position: relative; display: block; min-width: 0; margin: 0; padding: 0;
+  aspect-ratio: 88 / 64; border: none; border-radius: 4px; overflow: hidden; background: #10141e; cursor: pointer;
+  box-shadow: 0 0 0 1px #05070a, 0 1px 3px rgba(0, 0, 0, .5); }
+button.b-ico img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.b-fb { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 2px; font-size: 10px;
+  line-height: 1.2; color: var(--dim); overflow: hidden; }
+button.b-ico::after { content: ''; position: absolute; inset: 0; z-index: 1; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgba(146, 156, 176, .30); transition: box-shadow .15s; }
+button.b-ico.antique::after { box-shadow: inset 0 0 0 1px rgba(220, 161, 86, .55), inset 0 -2px 0 rgba(220, 161, 86, .85); }
+button.b-ico:hover::after { box-shadow: inset 0 0 0 1px rgba(214, 224, 244, .85); }
+button.b-ico.owned::after { box-shadow: inset 0 0 0 2px rgba(79, 209, 152, .85); }
+button.b-ico.on::after { box-shadow: inset 0 0 0 2px var(--gold), inset 0 0 8px rgba(231, 189, 95, .35); }
+button.b-ico.on { box-shadow: 0 0 0 1px #05070a, 0 0 8px rgba(231, 189, 95, .45); }
+button.b-ico.owned img { filter: saturate(.5) brightness(.8); }
+button.b-ico.unknown { cursor: default; opacity: .7; }
+.b-star, .b-own { position: absolute; z-index: 2; top: 2px; font-size: 11px; line-height: 1; text-shadow: 0 0 2px #000, 0 1px 2px #000; }
+.b-star { right: 3px; color: var(--gold); }
+.b-own { left: 3px; color: var(--ok); font-weight: 700; }
+.b-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px; margin-top: 5px; min-width: 0; }
+.b-label { flex: none; font-size: 11px; color: #6b7385; margin-right: 1px; }
+.pill { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; padding: 0 7px; border-radius: 999px;
+  font-size: 11px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill .ico-s { width: 18px; height: 13px; vertical-align: -2px; flex: none; }
+.pill.sv { color: #e6cf98; background: rgba(220, 161, 86, .07); border: 1px solid rgba(220, 161, 86, .24); cursor: help; }
+.pill.aug { color: #d6c2ff; background: rgba(184, 146, 255, .07); border: 1px solid rgba(184, 146, 255, .22); }
+
 /* 悬浮窗大小：暗金刻度滑块 + 百分比 + 常用档位 */
 .fs-box { margin: 4px 0 8px; padding: 9px 10px 8px; border-radius: 9px; border: 1px solid rgba(231, 189, 95, .16);
   background: linear-gradient(180deg, rgba(231, 189, 95, .06), rgba(231, 189, 95, .015)); min-width: 0; }

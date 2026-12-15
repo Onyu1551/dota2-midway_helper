@@ -24,7 +24,8 @@ function toast(msg) {
 document.querySelectorAll('.card h2').forEach(h => {
   const card = h.parentElement, key = 'collapse:' + card.id;
   if (localStorage.getItem(key) === '1') card.classList.add('collapsed');
-  h.addEventListener('click', () => {
+  h.addEventListener('click', ev => {
+    if (ev.target.closest && ev.target.closest('a')) return;  // 标题里的外链（高难通关路线）不折叠卡片
     card.classList.toggle('collapsed');
     localStorage.setItem(key, card.classList.contains('collapsed') ? '1' : '0');
   });
@@ -450,6 +451,69 @@ function renderPoolSection(adv) {
 
 const SLOT_NAMES = { item: '装备', shard: '阿哈利姆魔晶', souvenir: '纪念品', augmentupgrader: '强化升级', augmentcleanser: '强化清除' };
 
+// ---------- 高难通关路线：Midway of Madness 难度 6+ 优先的胜利构筑（advisor 的 builds）----------
+// 每套一张子卡：难度徽章 + 通关时长 + 「全加收藏」「仅看这套」，下面一排装备图标（点单个图标切换收藏，悬停看典藏卡片），
+// 再两行柔和胶囊：纪念品、核心强化
+const buildTime = s => s > 0 ? `${Math.floor(s / 60)}分${String(s % 60).padStart(2, '0')}秒` : '';
+function buildIcon(it) {
+  const info = itemInfo.get(it.name) || {};
+  const cls = ['b-ico', it.antique && 'antique', it.watched && 'on', it.owned && 'owned', !it.known && 'unknown'].filter(Boolean).join(' ');
+  const notes = [it.price ? `${fmt(it.price)} 金` : '', it.owned && '已拥有',
+    it.known ? (it.watched ? '点击图标取消收藏' : '点击图标加入收藏') : ''].filter(Boolean).join('。');
+  const img = info.icon ? `<img src="/icons/${encodeURIComponent(it.name)}.png" alt="" loading="lazy" onerror="this.remove()">` : '';
+  const attrs = it.known ? ` data-watch="${esc(it.name)}" data-on="${it.watched ? 1 : 0}" aria-pressed="${it.watched ? 'true' : 'false'}"` : ' disabled';
+  return `<button type="button" class="${cls}"${attrs} data-item="${esc(it.name)}" data-note="${esc(notes)}" aria-label="${esc(it.cn)}" title="${info.icon ? '' : esc(it.cn)}">
+    <span class="b-fb">${esc(it.cn)}</span>${img}${it.watched ? '<span class="b-star">★</span>' : ''}${it.owned ? '<span class="b-own">✓</span>' : ''}</button>`;
+}
+function renderBuilds(adv) {
+  if (!adv.hero) return '<div class="empty">识别到英雄后显示社区玩家打过的高难通关装备路线（难度 6+ 优先）。</div>';
+  const list = adv.builds || [];
+  if (!list.length) {
+    return `<div class="empty">选取率参考数据里还没有${esc(adv.hero.cn)}的高难通关构筑（数据每天自动更新），可以点标题右边的链接去 Midway of Madness 看看。</div>`;
+  }
+  return list.map((b, i) => {
+    const known = b.items.filter(x => x.known).length;
+    const hi = b.diff >= 6;
+    const add = b.all_watched
+      ? '<button type="button" class="b-btn done" disabled title="这套装备已经全部在关注里">已全收藏</button>'
+      : `<button type="button" class="b-btn add" data-batch="${i}" title="把这套里还没收藏的 ${known - b.watched_count} 件加入关注">全加收藏</button>`;
+    const only = `<button type="button" class="b-btn only" data-batch="${i}" data-replace="1" title="把本英雄的关注换成这套装备">仅看这套</button>`;
+    const sv = (b.souvenirs || []).map(s => `<span class="pill sv"${itemInfo.has(s.name) ? ` data-item="${esc(s.name)}"` : ''}>${ICO(s.name, 'ico-s')}${esc(s.cn)}</span>`).join('');
+    const aug = (b.augments || []).map(a => `<span class="pill aug" title="${esc(a.cn)}">${esc(a.cn)}</span>`).join('');
+    return `<div class="build${hi ? ' hi' : ''}">
+      <div class="b-head"><span class="diff ${hi ? 'hi' : 'mid'}" title="难度 ${b.diff} 胜利">难${b.diff}</span>
+        <span class="b-time" title="通关时长">${esc(buildTime(b.sec))}</span>
+        ${b.ally ? '<span class="b-ally" title="不是发布者本人，是同一局里队友用这个英雄的构筑">队友位</span>' : ''}
+        <a class="b-src" href="${esc(b.url)}" target="_blank" rel="noopener noreferrer" title="在 Midway of Madness 上看这套构筑">详情 ↗</a>
+        <span class="b-acts">${add}${only}</span></div>
+      <div class="b-items">${b.items.map(buildIcon).join('')}</div>
+      ${sv ? `<div class="b-row"><span class="b-label">纪念品</span>${sv}</div>` : ''}
+      ${aug ? `<div class="b-row"><span class="b-label">强化</span>${aug}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+function renderBuildsHead(adv) {
+  const a = $('#builds-link'), h = adv.hero;
+  a.hidden = !(h && h.builds_url);
+  if (h && h.builds_url) a.href = h.builds_url;
+  $('#builds-sub').textContent = h && h.n6 ? `难6+ 优先 · 社区难6+ ${h.n6} 套` : '难6+ 优先';
+}
+document.addEventListener('click', async ev => {
+  const btn = ev.target.closest && ev.target.closest('[data-batch]');
+  if (!btn || !last || !last.hero) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const b = (last.builds || [])[Number(btn.dataset.batch)];
+  if (!b) return;
+  const replace = btn.dataset.replace === '1';
+  btn.disabled = true;
+  const j = await postJSON('/api/watch-batch', { hero: last.hero.id || last.hero.npc, items: b.items.filter(x => x.known).map(x => x.name), replace });
+  if (j && j.ok) {
+    toast(replace ? `已改为只关注这套（${j.watch.length} 件）` : (j.added.length ? `已加入收藏 ${j.added.length} 件` : '这套已经全部收藏了'));
+    if (j.state) render(j.state);  // SSE 也会推送，这里先刷一次，关注区和商店池马上跟着变
+  } else btn.disabled = false;
+});
+
 function renderLimited(adv) {
   const L = adv.limited || {};
   const items = L.items || [];
@@ -692,6 +756,8 @@ function render(adv) {
   $('#sec-shop .body').innerHTML = renderShop(adv.shopping || []);
   $('#sec-aug .body').innerHTML = renderAug(adv);
   $('#sec-inv .body').innerHTML = renderInv(adv.inventory || []);
+  renderBuildsHead(adv);
+  $('#sec-builds .body').innerHTML = renderBuilds(adv);
   renderPoolSection(adv);
   $('#sec-limited .body').innerHTML = renderLimited(adv);
   $('#sec-souv .body').innerHTML = renderSouv(adv);
