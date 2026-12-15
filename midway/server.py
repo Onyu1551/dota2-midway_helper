@@ -14,7 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import advisor, config, diagnose, gsi, itemsearch, overlay, paths
+from . import advisor, config, diagnose, gsi, itemsearch, overlay, paths, tujian
 from .progress import Progress
 from .watchlist import Watchlist
 
@@ -76,6 +76,32 @@ class App:
         self._diag_err_logged = False
         self.bad_token_at = 0.0  # 最近一次收到令牌不对的推送：游戏在用旧的 GSI 配置
         self.stats_updater = None  # 选取率参考热更新（metastats.Updater），由 run.py 设置；测试里不设，不联网
+        self.tujian_updater = None  # 图鉴后台 / 一键更新（tujian.Updater），由 run.py 设置；测试里不设，不联网
+
+    # ---- 图鉴热更新 ----
+    def reload_tujian(self, tj: dict | None) -> None:
+        """换上新下载的图鉴（后台线程或 HTTP 线程调用）：强化建议、英雄池马上用新数据，不用重启。"""
+        with self.lock:
+            self.cat.set_tujian(tj)
+            self.meta["tujian_built"] = tj.get("built") if tj else None
+            self.meta["tujian_origin"] = tj.get("origin") if tj else None
+            self.version += 1
+        self.broadcast(force=True)
+
+    def tujian_status(self) -> dict:
+        tj = self.cat.tujian or {}
+        origin = tj.get("origin") if tj else None
+        return {"built": tj.get("built") or None, "origin": origin,
+                "label": tujian.ORIGIN_LABELS.get(origin, "本地") if tj else "缺失",
+                "updater": self.tujian_updater is not None}
+
+    def update_tujian(self) -> dict:
+        """手动更新图鉴（详情页按钮 / POST /api/update-tujian）：同步下载，写进 data/tujian.json，有变化就热替换。"""
+        if self.tujian_updater is None:
+            st = self.tujian_status()
+            return {"ok": False, "updated": False, "busy": False, "built": st["built"], "origin": st["origin"],
+                    "message": "这次运行没有打开图鉴在线更新"}
+        return self.tujian_updater.check()
 
     # ---- 选取率参考热更新 ----
     def reload_meta(self, ms) -> None:
@@ -417,7 +443,7 @@ class App:
             notes.append(display_note)
         if not self.cat.tujian:
             notes.append("缺少图鉴数据：强化建议不可用" + ("" if self.cat.heroes else "，古董按全部列出")
-                         + "（运行 python run.py --update-tujian 获取）。")
+                         + f"（{tujian.update_hint()}；联网后助手也会在后台自动重试）。")
         if out["hero"] and not out["hero"]["known_pool"] and self.cat.heroes:
             notes.append("没有这个英雄的商店池数据，古董按全部列出。")
         out["status"] = {
@@ -428,6 +454,7 @@ class App:
             "map": (self.gsi_state or {}).get("map", {}),
             "notes": notes,
             "meta": self.meta,
+            "tujian": self.tujian_status(),
         }
         out["status"]["display_mode"] = self.display_mode
         out["manual"] = self.manual
@@ -638,6 +665,12 @@ def make_handler(app: App):
                     return self._json({"ok": False, "error": "only local", "message": "只能在运行助手的电脑上更新"}, 403)
                 self._body(MAX_API_BODY)  # 读掉请求体（可以是空的 {}）
                 return self._json(app.update_stats())
+            if path == "/api/update-tujian":  # 同上：要联网下载、写 data/tujian.json，只允许本机触发
+                if not self._is_local():
+                    self.close_connection = True  # 请求体没读，不再复用这个连接
+                    return self._json({"ok": False, "error": "only local", "message": "只能在运行助手的电脑上更新"}, 403)
+                self._body(MAX_API_BODY)  # 读掉请求体（可以是空的 {}）
+                return self._json(app.update_tujian())
             if path == "/api/watch-batch":  # 一键收藏一整套：改写整份关注列表，只允许本机
                 data = self._local_post()
                 if data is None:

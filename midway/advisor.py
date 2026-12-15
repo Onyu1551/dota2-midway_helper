@@ -48,6 +48,7 @@ class Plan:
 
 class Catalog:
     def __init__(self, gamedata: dict, tujian: dict | None = None, meta_stats: MetaStats | None = None):
+        self._gamedata = gamedata  # 图鉴热更新（set_tujian）时用同一份游戏数据重建
         self.items: dict = gamedata["items"]
         # 大样本选取率参考（metastats.load()）；没有时各条目的 pick 为 None。
         # 每天热更新后由 set_meta 整个换掉；meta_rev 进分析缓存的键，换数据后旧缓存不会再被用到
@@ -115,6 +116,16 @@ class Catalog:
     def set_meta(self, meta_stats: MetaStats | None) -> None:
         """热替换选取率参考数据（后台线程调用）：先换引用再让分析缓存失效，正在算的建议用的还是旧数据，算完不会混进新缓存。"""
         self.meta = meta_stats if meta_stats is not None else MetaStats()
+        self.meta_rev += 1
+        _analyze_static.cache_clear()
+
+    def set_tujian(self, tujian: dict | None) -> None:
+        """热替换图鉴数据（后台线程调用）：用同一份游戏数据和选取率另建一个 Catalog，再把各字段换过来。
+        原地替换，悬浮窗、商店读屏、选取率更新器手里拿的还是这个对象；meta_rev 也进分析缓存的键，旧缓存不会再被用到。"""
+        fresh = Catalog(self._gamedata, tujian, self.meta)
+        for k, v in fresh.__dict__.items():
+            if k not in ("meta", "meta_rev"):
+                setattr(self, k, v)
         self.meta_rev += 1
         _analyze_static.cache_clear()
 

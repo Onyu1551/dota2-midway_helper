@@ -910,20 +910,30 @@ function render(adv) {
     (adv.pool_source === 'game'
       ? `英雄商店池、纪念品池、限时特惠和商店规则来自本机游戏文件${tj ? '；技能强化数值来自' + tj : ''}。`
       : (tj ? `英雄商店池与强化数值来自${tj}。` : '')) +
-    '商店刷新是随机的，这里按配方和价格给出路线，不代表一定能刷到。' + metaFoot(adv.meta_stats_info);
+    '商店刷新是随机的，这里按配方和价格给出路线，不代表一定能刷到。' + metaFoot(adv.meta_stats_info) + footActions(st.tujian);
 }
 
-// 页面底部「数据来源」里的选取率口径，以及「更新选取率」按钮（POST /api/update-stats，同步拉取并热替换）
-let statsBusy = false;
+// 页面底部「数据来源」里的选取率口径
+let statsBusy = false, tujianBusy = false;
 function metaFoot(info) {
-  const btn = `<button type="button" id="btn-stats" class="foot-btn"${statsBusy ? ' disabled' : ''} title="立即从 GitHub 拉取最新的选取率参考数据（平时每 24 小时自动检查一次）">${statsBusy ? '更新中…' : '更新选取率'}</button>`;
-  if (!info) return `<br>选取率参考：暂无数据${btn}`;
+  if (!info) return '<br>选取率参考：暂无数据。';
   const st = info.steam || {}, cm = info.community || {};
   const range = st.from && st.to && st.from !== st.to ? `${st.from} ~ ${st.to}` : (st.to || info.sampled || '?');
   const when = info.origin === 'cache' ? `${esc(info.date || '?')} 数据，每日自动热更新` : `${esc(info.date || '?')} 数据，随助手发布，每天自动检查更新`;
-  return `<br>选取率参考（${when}）${btn}：「通关」= Steam 全服连续 ${fmt(st.matches)} 局 / ${fmt(st.players)} 人次（不分难度，通关率 ${st.clear_rate ?? '?'}%，${esc(range)} 采集）`
+  return `<br>选取率参考（${when}）：「通关」= Steam 全服连续 ${fmt(st.matches)} 局 / ${fmt(st.players)} 人次（不分难度，通关率 ${st.clear_rate ?? '?'}%，${esc(range)} 采集）`
     + `里该英雄通关局结算时 6 个装备槽带它的比例；「难5+」= 社区 ${esc(cm.source || 'Midway of Madness')} ${fmt(cm.builds)} 局难度 ${cm.min_difficulty ?? 5}+ 胜利构筑`
     + `（${fmt(cm.heroes)} 位英雄，${esc(cm.as_of || '?')}）里该英雄的纪念品、强化选取率。只反映当时多数玩家的选择，不代表一定最强。`;
+}
+
+// 页面底部的「更新选取率」（POST /api/update-stats）和「更新图鉴」（POST /api/update-tujian）按钮，以及当前图鉴的日期和来源
+function tujianText(tj) {
+  if (!tj || !tj.built) return '图鉴：缺失（点「更新图鉴」下载）';
+  return `图鉴日期 ${esc(tj.built)}（${esc(tj.label || '本地')}）`;
+}
+function footActions(tj) {
+  const sb = `<button type="button" id="btn-stats" class="foot-btn"${statsBusy ? ' disabled' : ''} title="立即从 GitHub 拉取最新的选取率参考数据（平时每 24 小时自动检查一次）">${statsBusy ? '更新中…' : '更新选取率'}</button>`;
+  const tb = `<button type="button" id="btn-tujian" class="foot-btn"${tujianBusy ? ' disabled' : ''} title="立即从迷乱奇境图鉴 miluantujian.com 下载最新的技能强化和英雄池数据（平时启动后在后台自动更新；连不上时用程序内置的图鉴）">${tujianBusy ? '更新中…' : '更新图鉴'}</button>`;
+  return `<br><span class="foot-actions">${sb}${tb}<span id="tj-status" class="tj-status">${tujianText(tj)}</span></span>`;
 }
 
 async function updateStats() {
@@ -946,7 +956,35 @@ async function updateStats() {
     if (b2) { b2.disabled = false; b2.textContent = '更新选取率'; }
   }
 }
-$('#foot').addEventListener('click', e => { if (e.target.closest('#btn-stats')) updateStats(); });
+
+async function updateTujian() {
+  if (tujianBusy) return;
+  tujianBusy = true;
+  const b = $('#btn-tujian');
+  if (b) { b.disabled = true; b.textContent = '更新中…'; }
+  toast('正在从 miluantujian.com 下载图鉴，网络慢时可能要半分钟…');
+  try {
+    const r = await fetch('/api/update-tujian', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json();
+    if (j.error === 'only local') toast('只能在运行助手的电脑上更新图鉴');
+    else toast(j.message || (j.updated ? `图鉴已更新（日期 ${j.built}）` : '图鉴已是最新'));
+    tujianBusy = false;
+    if (j.ok) {  // 换了图鉴：英雄列表等目录数据也重新拿一次（SSE 也会推送新的建议）
+      await loadCatalog();
+      render(await (await fetch('/api/advice')).json());
+    }
+  } catch (e) {
+    toast('更新图鉴失败：' + e);
+  } finally {
+    tujianBusy = false;
+    const b2 = $('#btn-tujian');
+    if (b2) { b2.disabled = false; b2.textContent = '更新图鉴'; }
+  }
+}
+$('#foot').addEventListener('click', e => {
+  if (e.target.closest('#btn-stats')) updateStats();
+  else if (e.target.closest('#btn-tujian')) updateTujian();
+});
 
 setInterval(() => {
   if (!last || !last.status) return;
@@ -1000,12 +1038,15 @@ async function loadCatalog() {
   if (last) render(last);  // 目录到了以后补上图标和数值
   catalog.items = catalog.items.filter(i => i.kind !== 'recipe' && i.kind !== 'souvenir');  // 手动输入物品时不列出卷轴和纪念品
   const sel = $('#m-hero');
+  sel.querySelectorAll('option:not([value=""])').forEach(o => o.remove());  // 图鉴更新后会再调一次，先清掉旧的
   catalog.heroes.slice().sort((a, b) => a.cn.localeCompare(b.cn, 'zh-CN')).forEach(h => {
     const o = document.createElement('option'); o.value = h.id; o.textContent = h.cn; sel.appendChild(o);
   });
   const count = new Map();
   catalog.items.forEach(i => count.set(i.cn, (count.get(i.cn) || 0) + 1));
   const dl = $('#m-items');
+  dl.replaceChildren();
+  displayToName.clear();
   catalog.items.forEach(i => {
     const display = count.get(i.cn) > 1 ? `${i.cn} · ${i.name.replace(/^item_/, '')}` : i.cn;
     displayToName.set(display, i.name);

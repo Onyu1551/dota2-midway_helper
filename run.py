@@ -4,7 +4,7 @@
   python run.py                 启动助手：屏幕边上出现悬浮图标，点它展开建议
   python run.py --no-float      不用悬浮图标，改为打开网页小窗
   python run.py --check         只做自检（数据、GSI 配置、启动选项）
-  python run.py --update-tujian 重新下载图鉴数据（英雄商店池 / 强化）
+  python run.py --update-tujian 立即重新下载图鉴数据（英雄商店池 / 强化；平时自带内置图鉴，启动后在后台自动更新）
   python run.py --update-stats  立即检查并热更新选取率参考数据（平时启动后在后台每 24 小时自动检查一次）
   python run.py --rebuild       强制重新从游戏文件提取物品数据
   python run.py --lan           允许同一局域网的手机/平板打开详情页
@@ -124,20 +124,24 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
         try:
             tj = tujian.update()
         except tujian.TujianError as e:
-            print(f"[警告] {e}，继续使用本地缓存")
-            tj = tujian.load(auto_fetch=False)
+            print(f"[警告] {e}，继续使用本地或内置的图鉴")
+            tj = tujian.load(log=print)
     else:
-        tj = tujian.load(auto_fetch=True)
+        # 不联网：用本地下载的 / 内置兜底里较新的一份，启动零等待；最新图鉴由下面的 tj_updater 在后台下载
+        tj = tujian.load(log=print)
     meta = metastats.load(log=print)  # 选取率参考：热更新缓存和内置版里较新的一份；读不到时不显示选取率，不影响其他功能
     cat = advisor.Catalog(data, tj, meta)
     # 每天热更新选取率参考（GitHub data 分支，jsDelivr 优先）：后台线程里检查，断网不影响使用
     stats_updater = metastats.Updater(current=lambda: cat.meta, apply=cat.set_meta, log=print)
+    # 图鉴后台更新（miluantujian.com）：没有 data/tujian.json 或满 24 小时才下载，失败静默重试，成功后热替换
+    tj_updater = tujian.Updater(current=lambda: cat.tujian, apply=cat.set_tujian, log=print)
     if args.update_stats:
         print("正在检查选取率参考数据更新…")
         stats_updater.check(force=True)  # 结果（已热更新 / 已是最新 / 连不上）会记一行
-    src = "游戏文件" if cat.pool_source == "game" else (f"图鉴 {tj.get('built')}" if tj else "无")
+    src = "游戏文件" if cat.pool_source == "game" else (f"图鉴 {tujian.describe(tj)}" if tj else "无")
     print(f"物品 {len(data['items'])} 件；英雄商店池 {len(cat.heroes)} 名英雄（{src}）；" +
-          (f"技能强化数值：图鉴 {tj.get('built')}" if tj else "无图鉴数据，强化建议不可用"))
+          (f"技能强化数值：图鉴 {tujian.describe(tj)}" if tj else
+           f"无图鉴数据，强化建议不可用（{tujian.update_hint()}）"))
     info = cat.meta.info()
     if info:
         st, cm = info["steam"], info["community"]
@@ -190,6 +194,7 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
         "client_version": data.get("game", {}).get("client_version"),
         "gamedata_built": data.get("built_at"),
         "tujian_built": tj.get("built") if tj else None,
+        "tujian_origin": tj.get("origin") if tj else None,
     }, progress=prog, watchlist=Watchlist(paths.WATCHLIST_JSON), cfg=cfg, save_cfg=config.save)
     app.launch = launch
     app.display_mode = display
@@ -204,6 +209,8 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
     # 从这里起热更新要通过 App 换数据：建议缓存失效，并立即推给悬浮窗和详情页
     stats_updater.apply = app.reload_meta
     app.stats_updater = stats_updater
+    tj_updater.apply = app.reload_tujian
+    app.tujian_updater = tj_updater
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     url = f"http://127.0.0.1:{cfg['port']}/"
     try:
@@ -214,6 +221,7 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
     threading.Thread(target=app.run_diagnosis, kwargs={"force": True}, daemon=True).start()
     # 选取率参考热更新：满 24 小时才联网检查（刚用 --update-stats 成功检查过的不会重复），之后每小时看一次是否又满 24 小时
     stats_updater.start(stop)
+    tj_updater.start(stop)  # 图鉴：不阻塞启动，下载成功后热替换，失败隔一会儿静默重试
     print(f"详情页地址：{url}")
     if args.lan:
         ip = lan_ip()

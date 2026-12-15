@@ -436,5 +436,9 @@ button.b-ico.unknown { cursor: default; opacity: .7; }
 #foot button.foot-btn::before { content: "↻"; font-size: 11px; opacity: .85; }
 #foot button.foot-btn:hover { color: #f4d586; background: var(--gold-soft); border-color: var(--gold-edge); }
 #foot button.foot-btn:disabled { cursor: progress; color: var(--dim); background: transparent; border-color: var(--line-solid); }
+/* 页脚最后一行：「更新选取率」「更新图鉴」两个按钮和当前图鉴日期 / 来源（内置兜底 / 已同步） */
+#foot .foot-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 0; margin-top: 4px; }
+#foot .foot-actions button.foot-btn:first-child { margin-left: 0; }
+#foot .tj-status { margin-left: 8px; color: var(--dim); }
 #toast { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); background: #161b28; padding: 7px 14px;
   border-radius: 8px; border: 1px solid rgba(231, 189, 95, .28); z-index: 9; box-shadow: 0 8px 24px rgba(0, 0, 0, .55); }

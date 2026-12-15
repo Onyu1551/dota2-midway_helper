@@ -30,7 +30,7 @@
   2. 安装程序第一页**勾选「Add python.exe to PATH」**，再点「Install Now」。默认安装已经带有悬浮图标要用的 tkinter，其他选项不用改。
   3. 装完后打开「命令提示符」，输入 `python --version`，显示 3.10 以上的版本号就行。
 - **下载本项目**：在 GitHub 页面点绿色的「Code」→「Download ZIP」，解压到任意文件夹，`启动助手.bat` 就在里面。会用 git 的也可以 `git clone`。
-- 第一次运行时会联网下载一次图鉴数据（技能强化数值）。没网也能用，只是没有强化建议。
+- 图鉴数据（技能强化数值，出处 [迷乱奇境图鉴](https://miluantujian.com/)）随程序内置了一份，没网也有强化建议；联网时助手会在后台下载最新的。
 
 双击 `启动助手.bat` 后如果提示 `Python not found`，说明安装 Python 时没勾「Add python.exe to PATH」：重新运行 Python 安装包，选「Modify」→「Next」，勾选「Add Python to environment variables」，再点「Install」。
 
@@ -40,7 +40,7 @@
 2. **Dota 2 显示模式用「无边框窗口」或「窗口化」**（设置 → 视频 → 显示模式），两种都支持。只有「独占全屏」下任何窗口都盖不到游戏上面，助手检测到时会提示。
 3. **双击 `启动助手.bat`**。第一次启动会：
    - 从本机游戏文件提取物品、配方、中文名、英雄商店池和商店规则（约 1 秒），存到 `data/gamedata.json`；
-   - 下载图鉴数据（技能强化数值），存到 `data/tujian.json`；
+   - 先用程序内置的图鉴数据（技能强化数值）直接启动，不等网络；之后在后台下载最新图鉴，存到 `data/tujian.json`，下载好立即生效；
    - 在 `dota 2 beta\game\dota\cfg\gamestate_integration\` 里写入 `gamestate_integration_midway_helper.cfg`。
 4. **重启 Dota 2**（游戏只在启动时读取 GSI 配置），进入迷乱奇境，图标会自动刷新。
 
@@ -207,6 +207,7 @@
 - **限时特惠**：全英雄共用一个池，固定便宜 20%。按游戏规则，装备特惠只从特惠价低于你当前金钱 150% 的物品里出（都超出时不限），这里会标出当前金钱下可能出现哪些；部分物品对特定英雄换成升级版（例如有的英雄刷出的是 原力鞋 而不是 原力法杖），也会标出来。
 - **纪念品**：纪念品是到时候三选一，游戏不会把选项发给助手，这里列出本英雄主池和补充池的全部纪念品和说明，方便对照。游戏里选的时候，「纪念品选取率角标」会直接标在选项上。
 - **选取率参考**：英雄名旁边写着这个英雄在全服样本里的出场率和通关率；装备、古董、商店池旁边的「通关 39%」是该英雄通关局里带它的比例，纪念品和强化旁边的「难5+ 28%」是社区难度 5 以上胜利构筑里带它的比例。鼠标移上去看口径和样本数；虚线框表示这个英雄没有这件的记录，用的是全英雄的数据；变淡的是 0% 或样本少。悬浮面板里鼠标移到物品名上，卡片里也有一行「参考选取率」。页面底部「选取率参考」那一行写着数据日期，旁边的「更新选取率」按钮会立即检查一次线上数据，有新的就热替换（提示「已热更新至 2026-12-16」），已经是最新的提示「当前已是最新」；平时不用点，助手每 24 小时会在后台自动检查。
+- **更新图鉴**：页面底部「更新选取率」旁边的「更新图鉴」按钮会立即从 [迷乱奇境图鉴](https://miluantujian.com/) 下载最新的技能强化和英雄池数据，写进 `data/tujian.json` 并立即生效（提示「图鉴已更新（日期 2026-12-14）」「图鉴已是最新」或失败原因）。按钮旁边写着当前图鉴的日期和来源：「内置兜底」是随程序发布的那份，「已同步」是联网下载的。
 - **置顶**：让详情页窗口也盖在游戏上面。
 - 每个区块的标题可以点击折叠，折叠状态会记住。
 - **手机/平板看**：用 `python run.py --lan` 启动，命令行里（和 `logs\helper.log` 里）会显示局域网地址（Windows 防火墙可能会询问是否放行）。
@@ -218,7 +219,7 @@
 | `python run.py` | 正常启动（悬浮图标） |
 | `python run.py --no-float` | 不用悬浮图标，改为打开网页小窗（第一版的用法） |
 | `python run.py --check` | 只做自检：数据、GSI 配置、启动选项、显示模式 |
-| `python run.py --update-tujian` | 重新下载图鉴数据（图鉴更新或游戏打补丁后） |
+| `python run.py --update-tujian` | 立即重新下载图鉴数据（免安装版 `MidwayHelper.exe --update-tujian`；平时启动后会在后台自动更新） |
 | `python run.py --update-stats` | 立即检查并热更新选取率参考数据（平时启动后每 24 小时自动在后台检查） |
 | `python run.py --rebuild` | 强制重新提取游戏物品数据（一般不需要，游戏文件变化时会自动重新提取） |
 | `python run.py --port 3020` | 换端口（会同步改写 GSI 配置，之后要重启 Dota 2） |
@@ -249,6 +250,10 @@
 - **物品图标**：从 `pak01_dir.vpk` 里的 `panorama/images/items/*.vtex_c`（活动物品取自 `dark_carnival` 目录）按需解码成 PNG，缓存在 `data/icons/<游戏版本>/`。游戏更新后版本号变化，会自动重新生成。
 - **英雄商店池、纪念品池、限时特惠、商店规则**：读 `pak01_dir.vpk` 里的 `scripts/dark_carnival_game_mode_item_pool.vdata_c` 和 `scripts/dark_carnival_game_mode.vdata_c`（二进制 KV3，助手自己解析）。游戏打补丁后自动跟着更新。本机 Dota 2 里全部 92 个 vdata 文件都能完整解析；31 名英雄的商店池和同版本（7029）的图鉴逐个一致。
 - **技能强化数值**：取自 [迷乱奇境图鉴](https://miluantujian.com/)（玩家整理，数值以游戏内为准）。读不到游戏里的商店池时，商店池也改用图鉴。测试会把图鉴里全部古董的配方与游戏文件逐条核对，目前完全一致。
+  - **内置兜底**：随程序发布一份精简的 `midway/tujian_fallback.json`（约 215 KB，保留 `source`、`built` 等出处字段，免安装版也打包在里面），第一次启动、断网或连不上 miluantujian.com 时直接用它，启动不等网络。
+  - **读取顺序**：`data/tujian.json`（联网下载的）、`data/cache/` 里的原始数据、内置兜底，取合法且图鉴日期（`built`）最新的一份；本地文件坏了自动改用内置的。
+  - **后台更新**：启动几秒后在后台线程里检查，`data/tujian.json` 不存在或写入满 24 小时就下载（单个请求最多等 30 秒），失败隔 1 分钟、5 分钟各重试一次，再不行就等下一个小时，只在 `logs\helper.log` 里记一行，不弹窗。下载成功后用临时文件 + 原子替换写入，并立即换掉内存里的图鉴，不用重启。
+  - **手动更新**：详情页底部的「更新图鉴」按钮，或者 `python run.py --update-tujian`（免安装版 `MidwayHelper.exe --update-tujian`）。维护者发版前可以用 `python tools/update_tujian_fallback.py` 刷新内置兜底。
 - **成就定义**：`scripts/dark_carnival_game_mode_achievements.vdata_c` 和活动的本地化文件。
 - **选取率参考**：`meta_stats.json`（约 215 KB），每天自动更新，见下面「选取率参考的每日热更新」。随助手发布一份内置的 `midway/meta_stats.json`，文件缺了也不影响其他功能。下面的数字是内置版的：
   - 高难通关路线：同一批 Midway of Madness 构筑里只取胜利局，每位英雄最多 5 套（`heroes[npc].builds`：构筑 id、难度、通关秒数、最多 6 件成品 / 古董、纪念品、镶嵌次数最多的 4 个强化）。排序：难度 6+ 在前（难度高的在前，同难度满 5~6 件的、用时短的在前），不够 5 套才补难度 5；发布者本人的构筑优先，不够时补同局队友用这个英雄、至少 4 件成品的构筑；不到 4 件成品的残缺构筑不要，装备完全相同或有 5 件相同的只留排在前面的一套。内置版 31 位英雄都有难度 6+ 构筑，共 155 套。每个英雄还带 `slug`（网站英雄参数，如 `gyrocopter`、`legion_commander`）和 `n6`（难度 6+ 主角构筑数）。这些都是新增的可选字段，`schema` 仍是 1，v1.5.1 的助手照常读取、忽略它们。
@@ -338,7 +343,8 @@ midway/
   itemstats.py      按游戏提示框的规则生成物品数值文字
   vtex.py           解码游戏贴图（*.vtex_c → PNG，含 DXT1/DXT5/YCoCg）
   icons.py          物品图标缓存（按游戏版本存 PNG）
-  tujian.py         下载并解包图鉴数据
+  tujian.py         下载、解包、校验图鉴数据，内置兜底和后台更新
+  tujian_fallback.json  内置兜底图鉴（迷乱奇境图鉴的精简数据；联网下载的在 data/tujian.json）
   advisor.py        合成 / 购买 / 强化建议的核心计算
   gsi.py            GSI 数据解析、配置安装、启动项检查
   server.py         本地 HTTP 服务（GSI 接收、详情页、SSE 实时推送、诊断记录）
@@ -357,7 +363,8 @@ midway/
   console.py        命令行窗口：无控制台运行、挂到启动它的终端、隐藏独占的窗口、启动失败对话框
 web/                详情页（HTML/CSS/JS）
 tools/              维护用脚本：build_meta_stats.py（本机从原始样本生成选取率参考数据）、
-                    update_meta_stats.py（每日云端更新，只用标准库）、meta_static_ref.json（它用的静态参考映射表）
+                    update_meta_stats.py（每日云端更新，只用标准库）、meta_static_ref.json（它用的静态参考映射表）、
+                    update_tujian_fallback.py（刷新内置兜底图鉴）
 .github/workflows/  update-meta-stats.yml：每天更新选取率参考数据，发布到 data 分支
 tests/              单元测试与端到端测试
 data/               提取的数据、物品图标缓存、本地配置、关注列表和成就记录（自动生成）

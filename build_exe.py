@@ -26,6 +26,7 @@ PYINSTALLER = "pyinstaller>=6.10,<7"
 # 用户在程序文件夹里运行过以后会生成这些，压缩包里不能带（有令牌、Steam 账号等）
 PRIVATE = ("data", "logs")
 META_STATS = os.path.join(ROOT, "midway", "meta_stats.json")
+TUJIAN_FALLBACK = os.path.join(ROOT, "midway", "tujian_fallback.json")
 
 GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
 
@@ -61,6 +62,11 @@ GUIDE = """迷乱奇境实时出装助手 {version}（免安装版）
 并立即生效，不用重启；详情页底部「更新选取率」按钮可以马上检查一次，也可以运行 MidwayHelper.exe --update-stats。
 下载的数据坏了或比程序自带的旧时，自动用程序自带的那份。
 
+技能强化数值和英雄池来自迷乱奇境图鉴（https://miluantujian.com/，玩家整理，以游戏内为准）。程序里自带一份图鉴，
+第一次启动、断网或连不上图鉴网站时也能直接用，不用等；助手启动后在后台下载最新图鉴存到 data\\tujian.json
+（每 24 小时一次，失败会自动重试），下载好立即生效，不用重启。想马上更新：点详情页底部的「更新图鉴」按钮，
+旁边写着当前图鉴的日期和来源（内置兜底 / 已同步）；也可以运行 MidwayHelper.exe --update-tujian。
+
 一直灰圈、或者一直提示没加启动选项：先看悬浮面板顶部的提示，助手会检查正在运行的游戏，
 告诉你具体原因（比如启动选项拼错了、用了全角符号、改完没重启游戏）。
 启动选项要一字不差地写 -gamestateintegration（英文半角）；进游戏后圆标变绿就说明没问题。
@@ -89,6 +95,8 @@ def venv_python() -> str:
 def build(py: str) -> str:
     if not os.path.isfile(META_STATS):
         raise SystemExit(f"缺少 {META_STATS}（选取率参考数据），先运行 tools/build_meta_stats.py 生成。")
+    if not os.path.isfile(TUJIAN_FALLBACK):
+        raise SystemExit(f"缺少 {TUJIAN_FALLBACK}（内置兜底图鉴），先运行 tools/update_tujian_fallback.py 生成。")
     print("打包中（约一分钟）…")
     subprocess.check_call([
         py, "-m", "PyInstaller", "--noconfirm", "--clean", "--name", NAME,
@@ -98,6 +106,8 @@ def build(py: str) -> str:
         "--add-data", f"{os.path.join(ROOT, 'web')}{os.pathsep}web",
         # 选取率参考数据（paths.META_STATS_JSON 在打包资源的 midway/ 下面找它）
         "--add-data", f"{META_STATS}{os.pathsep}midway",
+        # 内置兜底图鉴（paths.TUJIAN_FALLBACK_JSON）：第一次启动连不上 miluantujian.com 也有强化建议
+        "--add-data", f"{TUJIAN_FALLBACK}{os.pathsep}midway",
         "--hidden-import", "midway.floater",  # 悬浮窗是在函数里按需导入的
         "--distpath", DIST, "--workpath", os.path.join(BUILD, "pyinstaller"), "--specpath", BUILD,
         os.path.join(ROOT, "run.py"),

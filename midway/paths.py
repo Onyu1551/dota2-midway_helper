@@ -25,6 +25,9 @@ LOG_DIR = os.path.join(PROJECT_DIR, "logs")
 WEB_DIR = os.path.join(RESOURCE_DIR, "web")
 GAMEDATA_JSON = os.path.join(DATA_DIR, "gamedata.json")
 TUJIAN_JSON = os.path.join(DATA_DIR, "tujian.json")
+# 随程序发布的图鉴兜底（迷乱奇境图鉴 miluantujian.com 的精简数据）：data/tujian.json 没有或坏了时用，
+# 打包时 build_exe.py 用 --add-data 带上
+TUJIAN_FALLBACK_JSON = os.path.join(RESOURCE_DIR, "midway", "tujian_fallback.json")
 CONFIG_JSON = os.path.join(DATA_DIR, "config.json")
 PROGRESS_JSON = os.path.join(DATA_DIR, "progress.json")
 WATCHLIST_JSON = os.path.join(DATA_DIR, "watchlist.json")
