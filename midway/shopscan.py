@@ -1066,11 +1066,13 @@ def _sv_group(hits: list[SouvenirHit], pitch: float, D: float) -> list[SouvenirH
 
 
 # ---- 角标：显示什么、摆在哪 ----
+# 商店装备和纪念品共用的双层描边铭牌：最外 1 像素深黑护边（游戏背景再花也压得住）+ 内层色框 + 底色 + 居中文字。
 # 样式 top = 这一组最高（★），normal = 普通，zero = 低选 / 0% / 全英雄数据或样本少，none = 没有数据
-HINT_RGB = {"top": (0xf2, 0xc9, 0x4c), "normal": (0x7f, 0x88, 0x9c), "zero": (0x4a, 0x50, 0x5e),
-            "none": (0x4a, 0x50, 0x5e)}  # 角标边框颜色
-HINT_FG = {"top": "#f2c94c", "normal": "#e6e8ee", "zero": "#80869a", "none": "#80869a"}
-HINT_BG = {"top": "#231b08", "normal": "#14161d", "zero": "#14161d", "none": "#14161d"}
+HINT_GUARD = "#05070a"  # 最外层护边
+HINT_RGB = {"top": (0xe7, 0xbd, 0x5f), "normal": (0x3d, 0x54, 0x70), "zero": (0x36, 0x3d, 0x4a),
+            "none": (0x36, 0x3d, 0x4a)}  # 内层色框（截屏自检比的就是它，见 hint_probe）
+HINT_FG = {"top": "#ffe394", "normal": "#dbe9f8", "zero": "#8e97a8", "none": "#8e97a8"}
+HINT_BG = {"top": "#241c0c", "normal": "#111722", "zero": "#13161d", "none": "#13161d"}
 LOW_PCT = 1.0  # 选取率低于这个（显示成 0% 或 <1%）用低调的灰色铭牌
 SHOP_TOP_MIN = 10.0  # 商店装备：这一组里最高的选取率至少这么多才标 ★（都很低时标了也没意义）
 BASIS_LABEL = {"n5": "难5+", "win": "通关"}
@@ -1216,5 +1218,5 @@ def hint_geometry(box: tuple, bw: int, bh: int, clip: tuple | None = None, outer
 
 
 def hint_probe(X: int, Y: int, bw: int) -> tuple[int, int]:
-    """角标上边框正中间的一个点（屏幕坐标），用来截屏自检角标有没有显示出来。"""
-    return X + bw // 2, Y
+    """角标内层色框上边正中间的一个点（屏幕坐标；最外 1 像素是深黑护边），用来截屏自检角标有没有显示出来。"""
+    return X + bw // 2, Y + 1

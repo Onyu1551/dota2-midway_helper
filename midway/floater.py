@@ -20,17 +20,21 @@ import tkinter.font as tkfont
 from . import config, hotkeys, overlay, screencap, shopscan
 from .itemstats import VAL_CLOSE, VAL_OPEN
 
+# 配色和详情页（web/style.css）一致：黑曜石底 + 暖香槟金 + 翡翠绿 + 秘法紫 + 冰蓝
 C = {
-    "bg": "#12141a", "card": "#1b1e27", "line": "#3b4252", "btn": "#252a36",
-    "text": "#e6e8ee", "dim": "#9aa1b2", "ok": "#4cc38a", "warn": "#e9b44c", "info": "#5aa9e6",
-    "aug": "#b98cf0", "bad": "#e5675a", "gold": "#f2c94c", "note_fg": "#f3d48b", "note_bg": "#3a2f17",
-    "badge": "#2f8f5f", "badge_ring": "#7ee0ad", "ready": "#8a6a1c",
-    "tip": "#0d0f14", "stat": "#9be2bf", "ab": "#d9c3ff", "hint": "#6b7385",
+    "bg": "#0f131b", "card": "#131722", "line": "#2a3142", "edge": "#05070a", "btn": "#1a2030",
+    "btn_hover": "#283149", "head": "#141925", "head_line": "#3a3322",
+    "text": "#e8ecf4", "dim": "#929cb0", "ok": "#4fd198", "warn": "#e8a952", "info": "#6cb8f6",
+    "aug": "#b892ff", "bad": "#eb6f66", "gold": "#e7bd5f", "note_fg": "#f4d586", "note_bg": "#2a2214",
+    "badge": "#1f7a55", "badge_ring": "#7fe8bb", "ready": "#6b5217",
+    "icon": "#10141e", "icon_hover": "#192030",
+    "tip": "#0c0f16", "tip_line": "#4f4122", "tip_glow": "#5a4820",
+    "stat": "#9be2bf", "ab": "#d6c2ff", "hint": "#6b7385",
 }
 ITEM_ICON_H = 18  # 面板里物品图标的高度（逻辑像素）
 TIP_ICON_H = 36   # 数值卡片里的图标高度
 TIP_W = 300
-RING = {"wait": "#596070", "menu": "#3d8f6a", "live": "#4cc38a", "manual": "#5aa9e6"}
+RING = {"wait": "#5a6274", "menu": "#3d8f6a", "live": "#4fd198", "manual": "#6cb8f6"}  # 圆标内层状态亮环
 KEY = "#ff00fe"  # 透明色：Windows 下这个颜色的像素完全透明，圆标四角不会挡住游戏
 ICON = 52  # 图标直径（逻辑像素，会按系统缩放放大）
 PANEL_W = 360
@@ -424,7 +428,7 @@ class SouvenirBadges:
         px = shopscan.hint_font_px(h.rect[3])
         f = self.font(px)
         text = shopscan.hint_text(h)
-        padx, pady = max(4, round(px * 0.45)), max(1, round(px * 0.15))
+        padx, pady = max(6, round(px * 0.6)), max(3, round(px * 0.25))  # 左右留白饱满一点，含护边和色框
         bw = f.measure(text) + 2 * padx
         bh = f.metrics("linespace") + 2 * pady
         X, Y, _ = shopscan.hint_geometry(h.rect, bw, bh, clip, h.frame, h.avoid)
@@ -469,11 +473,14 @@ class SouvenirBadges:
         geo = (X, Y, bw, bh, text, style)
         if w["geo"] != geo:
             top, cv = w["top"], w["cv"]
-            t = max(1, round(px / 9)) + (1 if style == "top" else 0)  # 最高的那个边框粗一点、金色
+            # 双层描边铭牌：1 像素深黑护边 → 内层色框（最高的金色、粗一点）→ 底色 → 居中文字
+            g = 1
+            t = max(1, round(px / 10)) + (1 if style == "top" else 0)
             cv.configure(width=bw, height=bh)
             cv.delete("all")
-            cv.create_rectangle(0, 0, bw, bh, fill=_hex(shopscan.HINT_RGB[style]), outline="")
-            cv.create_rectangle(t, t, bw - t, bh - t, fill=shopscan.HINT_BG[style], outline="")
+            cv.create_rectangle(0, 0, bw, bh, fill=shopscan.HINT_GUARD, outline="")
+            cv.create_rectangle(g, g, bw - g, bh - g, fill=_hex(shopscan.HINT_RGB[style]), outline="")
+            cv.create_rectangle(g + t, g + t, bw - g - t, bh - g - t, fill=shopscan.HINT_BG[style], outline="")
             cv.create_text(bw / 2, bh / 2, text=text, fill=shopscan.HINT_FG[style], font=self.font(px))
             top.geometry(f"{bw}x{bh}+{X}+{Y}")
             top.update_idletasks()  # 先让新位置生效再调层级（同 ShopMarks._place）
@@ -491,6 +498,7 @@ class Floater:
         self.save_cfg = save_cfg or (lambda c: None)
         self.log = log
         self._hidden_user = False  # 快捷键隐藏
+        self._hover = False  # 鼠标在圆标上：底色轻微提亮
         self._hidden_auto = False  # 「只在 Dota 在前台时显示」时，切出游戏自动隐藏
         self._click_through = bool((cfg.get("floater") or {}).get("click_through"))
         f0 = cfg.get("floater") or {}
@@ -565,15 +573,19 @@ class Floater:
             r.attributes("-transparentcolor", KEY)
         cv = self.cv = tk.Canvas(r, width=size, height=size, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
         cv.pack()
-        m = self.px(3)
-        self._oval = cv.create_oval(m, m, size - m, size - m, fill=C["card"], outline=RING["wait"],
-                                    width=max(2, self.px(3)))
+        # 双环徽章：外层极暗护边（亮背景上不吃色）+ 内层状态亮环，中间深黑曜石底
+        g, ring = self.px(1), max(2, self.px(2.5))
+        self._guard = cv.create_oval(g, g, size - g, size - g, fill=C["edge"], outline="")
+        m = g + self.px(1.5) + ring / 2
+        self._oval = cv.create_oval(m, m, size - m, size - m, fill=C["icon"], outline=RING["wait"], width=ring)
         self._t_main = cv.create_text(size / 2, size / 2, text="迷", fill=C["dim"], font=self.f_char)
         self._t_sub = cv.create_text(size / 2, size * 0.74, text="", fill=C["text"], font=self.f_tiny)
         cv.bind("<ButtonPress-1>", self._press)
         cv.bind("<B1-Motion>", self._motion)
         cv.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=True))
         cv.bind("<ButtonRelease-3>", lambda e: self.toggle())
+        cv.bind("<Enter>", lambda e: self._set_hover(True))
+        cv.bind("<Leave>", lambda e: self._set_hover(False))
         x, y = self._initial_pos(size)
         # 图标位置以这里记录的为准：geometry() 改位置后 winfo_x() 要等窗口系统处理完才会更新
         self._pos = (x, y)
@@ -588,49 +600,57 @@ class Floater:
         p.title(WINDOW_NAME)
         p.overrideredirect(True)
         p.attributes("-topmost", True)
-        # 面板不透明：游戏画面花哨时半透明会让文字难认
-        p.configure(bg=C["line"])
-        inner = tk.Frame(p, bg=C["bg"])
+        # 面板不透明：游戏画面花哨时半透明会让文字难认。边框两层：外面 1 像素深黑护边，里面 1 像素细线框
+        p.configure(bg=C["edge"])
+        frame = tk.Frame(p, bg=C["line"])
+        frame.pack(fill="both", expand=True, padx=1, pady=1)
+        inner = tk.Frame(frame, bg=C["bg"])
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        head = self.head = tk.Frame(inner, bg=C["bg"], cursor="fleur")
-        head.pack(fill="x", padx=self.px(10), pady=(self.px(7), self.px(3)))
-        self.l_hero = tk.Label(head, text="", font=self.f_head, fg=C["text"], bg=C["bg"], anchor="w")
+        # 顶部标题区：略亮一点的底色，下面一道暗金细线和正文分开
+        bar = self.head_bar = tk.Frame(inner, bg=C["head"], cursor="fleur")
+        bar.pack(fill="x")
+        tk.Frame(inner, bg=C["head_line"], height=1).pack(fill="x")
+        head = self.head = tk.Frame(bar, bg=C["head"], cursor="fleur")
+        head.pack(fill="x", padx=self.px(10), pady=(self.px(6), self.px(6)))
+        self.l_hero = tk.Label(head, text="", font=self.f_head, fg=C["text"], bg=C["head"], anchor="w")
         self.l_hero.pack(side="left")
-        self.l_gold = tk.Label(head, text="", font=self.f_bold, fg=C["gold"], bg=C["bg"])
+        self.l_gold = tk.Label(head, text="", font=self.f_bold, fg=C["gold"], bg=C["head"])
         self.l_gold.pack(side="left", padx=(self.px(6), 0))
         for text, cmd in (("退出", self._quit), ("收起", self.toggle), ("详情", self._details),
                           ("穿透", lambda: self.set_click_through(True))):
             b = tk.Label(head, text=text, font=self.f_body, fg=C["dim"], bg=C["btn"], cursor="hand2",
-                         padx=self.px(6), pady=self.px(1))
+                         padx=self.px(7), pady=self.px(1), highlightthickness=1, highlightbackground=C["line"],
+                         highlightcolor=C["line"])
             b.pack(side="right", padx=(self.px(4), 0))
             b.bind("<ButtonRelease-1>", lambda e, c=cmd: c())
-            b.bind("<Enter>", lambda e, w=b: w.configure(fg=C["text"]))
-            b.bind("<Leave>", lambda e, w=b: w.configure(fg=C["dim"]))
+            b.bind("<Enter>", lambda e, w=b: w.configure(fg=C["text"], bg=C["btn_hover"],
+                                                        highlightbackground=C["gold"]))
+            b.bind("<Leave>", lambda e, w=b: w.configure(fg=C["dim"], bg=C["btn"], highlightbackground=C["line"]))
         # 拖动面板标题栏也能移动（图标跟着走）
-        for w in (head, self.l_hero, self.l_gold):
+        for w in (bar, head, self.l_hero, self.l_gold):
             w.bind("<ButtonPress-1>", self._press)
             w.bind("<B1-Motion>", self._motion)
             w.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=False))
 
         t = self.txt = tk.Text(inner, wrap="word", font=self.f_body, bg=C["bg"], fg=C["text"], bd=0,
-                               highlightthickness=0, padx=self.px(10), pady=self.px(2), cursor="arrow",
-                               spacing1=self.px(1), spacing3=self.px(1), takefocus=0,
+                               highlightthickness=0, padx=self.px(11), pady=self.px(3), cursor="arrow",
+                               spacing1=self.px(2), spacing3=self.px(1), takefocus=0,
                                selectbackground=C["bg"], inactiveselectbackground=C["bg"])
-        t.pack(fill="both", expand=True, pady=(0, self.px(6)))
+        t.pack(fill="both", expand=True, pady=(self.px(4), self.px(6)))
         for tag, opts in {
             "name": {"font": self.f_bold, "foreground": C["text"]},
             "dim": {"foreground": C["dim"]}, "gold": {"foreground": C["gold"]},
             "ok": {"foreground": C["ok"]}, "bad": {"foreground": C["bad"]},
             "warn": {"foreground": C["warn"]}, "info": {"foreground": C["info"]}, "aug": {"foreground": C["aug"]},
-            "note": {"foreground": C["note_fg"], "background": C["note_bg"], "spacing1": self.px(2),
-                     "spacing3": self.px(2)},
+            "note": {"foreground": C["note_fg"], "background": C["note_bg"], "spacing1": self.px(3),
+                     "spacing3": self.px(3)},
             "entry": {"lmargin2": self.px(12)},
         }.items():
             t.tag_configure(tag, **opts)
         for tag, color in (("h_ok", C["ok"]), ("h_warn", C["warn"]), ("h_info", C["info"]), ("h_aug", C["aug"]),
                            ("h_star", C["gold"])):
-            t.tag_configure(tag, font=self.f_bold, foreground=color, spacing1=self.px(7))
+            t.tag_configure(tag, font=self.f_bold, foreground=color, spacing1=self.px(9), spacing3=self.px(1))
         for seq in ("<Button-1>", "<B1-Motion>", "<Double-1>", "<Triple-1>"):
             t.bind(seq, lambda e: "break")  # 只读展示，禁止选中文字
         # 面板第一次显示时文字区的实际宽度要等窗口真正铺开后才确定，宽度变化时重新量高度
@@ -651,11 +671,15 @@ class Floater:
         tp.title(WINDOW_NAME)
         tp.overrideredirect(True)
         tp.attributes("-topmost", True)
-        tp.configure(bg=C["line"])
-        t = self.tip_txt = tk.Text(tp, wrap="word", font=self.f_body, bg=C["tip"], fg=C["text"], bd=0,
-                                   highlightthickness=0, padx=self.px(10), pady=self.px(8), cursor="arrow",
+        # 典藏风边框：外层深黑护边 + 内层淡暗金细线，顶上一道暗金微光条
+        tp.configure(bg=C["edge"])
+        frame = tk.Frame(tp, bg=C["tip_line"])
+        frame.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Frame(frame, bg=C["tip_glow"], height=self.px(2)).pack(fill="x", padx=1, pady=(1, 0))
+        t = self.tip_txt = tk.Text(frame, wrap="word", font=self.f_body, bg=C["tip"], fg=C["text"], bd=0,
+                                   highlightthickness=0, padx=self.px(11), pady=self.px(8), cursor="arrow",
                                    spacing1=self.px(1), spacing3=self.px(1), takefocus=0, width=1, height=1)
-        t.pack(fill="both", expand=True, padx=1, pady=1)
+        t.pack(fill="both", expand=True, padx=1, pady=(0, 1))
         for tag, opts in {
             "t_name": {"font": self.f_head, "foreground": C["text"]},
             "t_sub": {"foreground": C["gold"]},
@@ -712,6 +736,11 @@ class Floater:
                 self._fit_panel()
 
     # ---------------------------------------------------------------- 绘制
+    def _set_hover(self, on: bool):
+        self._hover = on
+        if self._view and self._flash_left <= 0:
+            self._paint_icon(self._view)
+
     def _paint_icon(self, view: dict, flash: bool = False):
         cv, size = self.cv, self.px(ICON)
         n = view["badge"]
@@ -725,7 +754,8 @@ class Floater:
             cv.coords(self._t_main, size / 2, size * 0.42)
             cv.itemconfigure(self._t_sub, text="待刷出" if ready else "可合成", fill=fg)
         else:
-            cv.itemconfigure(self._oval, fill=C["card"], outline=RING.get(view["state"], RING["wait"]))
+            cv.itemconfigure(self._oval, fill=C["icon_hover"] if self._hover else C["icon"],
+                             outline=RING.get(view["state"], RING["wait"]))
             cv.itemconfigure(self._t_main, text="迷", font=self.f_char,
                              fill=C["dim"] if view["state"] == "wait" else C["text"])
             cv.coords(self._t_main, size / 2, size / 2)
@@ -926,7 +956,8 @@ class Floater:
         if isinstance(res, tuple):
             res = res[0]
         _, top, _, bottom = self._area()
-        self._tip_h = max(self.px(40), min(int(res or 0) + 2 * int(str(t.cget("pady"))) + self.px(4),
+        # 文字高度 + 上下内边距 + 两层边框和顶上的微光条
+        self._tip_h = max(self.px(40), min(int(res or 0) + 2 * int(str(t.cget("pady"))) + self.px(6) + 3,
                                            int((bottom - top) * 0.8)))
 
     def _place_tip(self, y_root: int):
@@ -959,8 +990,8 @@ class Floater:
         res = t.count("1.0", "end", "ypixels")
         if isinstance(res, tuple):
             res = res[0]
-        text_h = int(res or 0) + 2 * int(str(t.cget("pady"))) + self.px(6)
-        head_h = self.head.winfo_reqheight() + self.px(10)
+        text_h = int(res or 0) + 2 * int(str(t.cget("pady"))) + self.px(10)
+        head_h = self.head_bar.winfo_reqheight() + 1 + 4  # 标题区 + 分隔线 + 两层边框
         _, top, _, bottom = self._area()
         self._panel_h = max(self.px(80), min(head_h + text_h, int((bottom - top) * MAX_PANEL_RATIO)))
         self._place_panel()

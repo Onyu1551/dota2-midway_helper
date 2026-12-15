@@ -84,12 +84,14 @@ function affordText(ok, cost) {
   if (ok) return '<span class="yes">金钱够</span>';
   return `<span class="no">还差 ${fmt(cost - (last && last.gold || 0))}</span>`;
 }
-const progressBar = p => `<span class="progress"><i style="width:${Math.round(p * 100)}%"></i></span><span class="pct">${Math.round(p * 100)}%</span>`;
+// 进度条和百分比包在一起：窄窗换行时整组一起换，不会只剩一个百分比掉到下一行
+const progressBar = p => `<span class="prog"><span class="progress"><i style="width:${Math.round(p * 100)}%"></i></span><span class="pct">${Math.round(p * 100)}%</span></span>`;
 
 // ---------- 物品图标、数值、悬停卡片 ----------
 const itemInfo = new Map();  // 物品名 → 目录里的信息（图标、数值、配方）
+// 古董图标多一圈古铜金描边（style.css 的 .ico.antique）
 const ICO = (name, cls = 'ico') => (itemInfo.get(name) || {}).icon
-  ? `<img class="${cls}" src="/icons/${encodeURIComponent(name)}.png" alt="" loading="lazy" onerror="this.remove()">` : '';
+  ? `<img class="${cls}${itemInfo.get(name).kind === 'antique' ? ' antique' : ''}" src="/icons/${encodeURIComponent(name)}.png" alt="" loading="lazy" onerror="this.remove()">` : '';
 const itemName = (name, cn) => `<span class="it" data-item="${esc(name)}">${ICO(name)}${esc(cn)}</span>`;
 // note：悬停卡片底部额外显示的一行说明（比如这件物品可以用来合成什么）
 const itemChip = (name, text, cls = '', note = '') =>
