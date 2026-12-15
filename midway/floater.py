@@ -53,7 +53,7 @@ MARK_CHECK_DELAY = 400  # 框摆出来多少毫秒后截屏核对一次
 MARK_POOL = 8  # 先建好的框窗口数；第一次显示窗口时可能抢一下焦点，所以不在游戏里临时建
 # 不用的框挪到这里。不能用 -32000：Windows 把最小化的窗口放在那个位置，Tk 会当成最小化，之后就挪不回来了
 OFFSCREEN = "+-20000+-20000"
-HINT_POOL = 6  # 先建好的纪念品选取率角标窗口数（三选一，偶尔四个，再加商店限时特惠）
+HINT_POOL = 10  # 先建好的选取率角标窗口数：商店主商品最多 4~6 件 + 限时特惠几件，或纪念品三选一（偶尔四个）
 
 
 def _fmt(n) -> str:
@@ -386,7 +386,7 @@ class ShopMarks:
 
 
 class SouvenirBadges:
-    """选纪念品时摆在每个候选纪念品正上方的选取率角标。每个角标是一个小窗口，窗口样式和悬浮圆标完全一样
+    """选纪念品时摆在每个候选纪念品正上方、买装备时摆在商店主商品和限时特惠装备正上方的选取率角标（同一个窗口池）。每个角标是一个小窗口，窗口样式和悬浮圆标完全一样
     （置顶、不抢焦点、不进任务栏，见 overlay.make_overlay_window；不加整窗穿透、不排除截屏，免得 4K 无边框下看不见）。
     窗口先建好放在池子里，平时挪到屏幕外面：在游戏里临时建窗、反复隐藏再显示，Tk 可能会把它激活，抢走键盘焦点。
     角标只摆在图标外面（上方，放不下时下方），不挡图标、不挡点卡片，也不会被下一帧截进比对的区域。"""
@@ -427,7 +427,7 @@ class SouvenirBadges:
         padx, pady = max(4, round(px * 0.45)), max(1, round(px * 0.15))
         bw = f.measure(text) + 2 * padx
         bh = f.metrics("linespace") + 2 * pady
-        X, Y, _ = shopscan.hint_geometry(h.rect, bw, bh, clip)
+        X, Y, _ = shopscan.hint_geometry(h.rect, bw, bh, clip, h.frame, h.avoid)
         return X, Y, bw, bh, text, shopscan.hint_style(h), px
 
     def shown(self) -> int:
@@ -443,7 +443,8 @@ class SouvenirBadges:
         return f"角标窗口 {overlay.describe_window(hwnd)}，{where}"
 
     def show(self, hints, clip=None) -> None:
-        key = [(h.name, h.top, h.pct, h.approx, tuple(int(round(v)) for v in h.rect)) for h in hints] + [clip]
+        key = [(h.name, h.top, h.pct, h.approx, h.basis, h.frame, tuple(int(round(v)) for v in h.rect))
+               for h in hints] + [clip]
         if key == self._shown:
             return
         self._shown = key
@@ -1156,25 +1157,29 @@ class Floater:
         """把读屏的结果（商店框、纪念品选取率角标）画到游戏上。关掉设置、按快捷键隐藏、切出游戏时立刻撤掉。"""
         on = config.floater_flag(f, "shop_marks") and not self._hidden_user
         sv_on = config.floater_flag(f, "souvenir_hints") and not self._hidden_user
+        pick_on = config.floater_flag(f, "shop_pick_hints") and not self._hidden_user
         self.shop.enabled, self.shop.souvenir_enabled = on, sv_on
+        self.shop.pick_enabled = pick_on
         ver, marks = self.shop.snapshot()
         hver, hints = self.shop.hint_snapshot()
         clip = self.shop.rect
-        if (marks or hints) and overlay.IS_WIN and (on or sv_on):
+        if (marks or hints) and overlay.IS_WIN and (on or sv_on or pick_on):
             # 读屏线程最多一秒后才发现切出了游戏、或者窗口化时游戏窗口被拖走 / 改了大小，这里先撤，不留在旧位置
             fg = overlay.foreground_dota()
             if fg is None or self.shop.stale(screencap.client_rect(fg)):
-                on = sv_on = False
-        state = (ver, on, hver, sv_on)
+                on = sv_on = pick_on = False
+        # 两种角标各听各的开关：商店装备（basis=win）和纪念品（basis=n5）
+        hints = [h for h in hints if (pick_on if h.basis == "win" else sv_on)]
+        state = (ver, on, hver, sv_on, pick_on)
         if state != self._marks_state:
             self._marks_state = state
             self.marks.show(marks if on else [])
-            self.badges.show(hints if sv_on else [], clip)
-            if (on and marks) or (sv_on and hints):
+            self.badges.show(hints, clip)
+            if (on and marks) or hints:
                 self._marks_raised = now
             if on and marks:
                 self.root.after(MARK_CHECK_DELAY, lambda ms=list(marks): self._verify_marks(ms))
-            if sv_on and hints:
+            if hints:
                 self.root.after(MARK_CHECK_DELAY, lambda hs=list(hints): self._verify_hints(hs))
             self.refresh()  # 面板里「商店里能买」那一行跟着变
         elif (self.marks.shown() or self.badges.shown()) and now - self._marks_raised >= MARK_RAISE_EVERY:
@@ -1203,7 +1208,10 @@ class Floater:
             if first and hints:
                 above = first[1] + first[3] <= hints[0].rect[1]
                 where = f"，第一个在 {first[0]},{first[1]} {first[2]}×{first[3]}（图标{'上方' if above else '下方'}）"
-            self.log(f"纪念品角标：摆出 {len(placed)} 个，截屏核对看得见 {seen} 个{where}" +
+            shop_n = sum(1 for h in hints[:len(placed)] if h.basis == "win")
+            kinds = "、".join(x for x in (shop_n and f"商店装备 {shop_n} 个",
+                                          len(placed) - shop_n and f"纪念品 {len(placed) - shop_n} 个") if x)
+            self.log(f"选取率角标：摆出 {len(placed)} 个（{kinds}），截屏核对看得见 {seen} 个{where}" +
                      ("" if seen == len(placed) else f"（{self.badges.describe()}）"))
 
     def _verify_marks(self, marks: list):

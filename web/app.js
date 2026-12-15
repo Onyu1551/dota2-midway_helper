@@ -386,7 +386,9 @@ function renderSettings(adv) {
     html += `<label class="opt"><input type="checkbox" data-setting="shop_marks"${s.shop_marks ? ' checked' : ''}>
       在游戏商店里画框：金框是关注的物品，青框是它们还缺的配件和中间件（读屏幕画面认图标，不读游戏内存）</label>
     <label class="opt"><input type="checkbox" data-setting="souvenir_hints"${s.souvenir_hints ? ' checked' : ''}>
-      选纪念品时在游戏内显示难 5+ 选取率：在每个候选纪念品上方标出难度 5+ 胜利构筑里的选取率，最高的标 ★（不用关注装备）</label>`;
+      选纪念品时在游戏内显示难 5+ 选取率：在每个候选纪念品上方标出难度 5+ 胜利构筑里的选取率，最高的标 ★（不用关注装备）</label>
+    <label class="opt"><input type="checkbox" data-setting="shop_pick_hints"${s.shop_pick_hints ? ' checked' : ''}>
+      买装备时在商店里显示选取率：在主商品和限时特惠装备上方标出本英雄通关局选取率，最高且 ≥10% 的标 ★（不用关注装备）</label>`;
   }
   html += keys.length
     ? `<div class="sub">快捷键（游戏里也能用，可以在 data/config.json 的 hotkeys 里改）</div>${keys.map(k =>

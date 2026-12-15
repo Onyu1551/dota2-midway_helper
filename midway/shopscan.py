@@ -1,5 +1,5 @@
-"""商店读屏：认出游戏商店里正在卖的物品，给关注的成品和它还缺的东西画框；
-认出纪念品选项（事件 NPC 对话框、商店限时特惠），给选取率角标定位置和内容（文件末尾「纪念品选取率」一节）。
+"""商店读屏：认出游戏商店里正在卖的物品，给关注的成品和它还缺的东西画框，给主商品和限时特惠装备算通关局选取率角标；
+认出纪念品选项（事件 NPC 对话框、商店限时特惠），给选取率角标定位置和内容（文件末尾「纪念品选取率」「角标」两节）。
 
 只读屏幕上的像素（和截图一样），不读游戏内存，也不改游戏文件；只用标准库。
 这个文件只有识别逻辑，可以拿图片直接测试；截屏在 screencap.py，后台线程在 shopwatch.py，画框在 floater.py。
@@ -1066,21 +1066,28 @@ def _sv_group(hits: list[SouvenirHit], pitch: float, D: float) -> list[SouvenirH
 
 
 # ---- 角标：显示什么、摆在哪 ----
+# 样式 top = 这一组最高（★），normal = 普通，zero = 低选 / 0% / 全英雄数据或样本少，none = 没有数据
 HINT_RGB = {"top": (0xf2, 0xc9, 0x4c), "normal": (0x7f, 0x88, 0x9c), "zero": (0x4a, 0x50, 0x5e),
             "none": (0x4a, 0x50, 0x5e)}  # 角标边框颜色
 HINT_FG = {"top": "#f2c94c", "normal": "#e6e8ee", "zero": "#80869a", "none": "#80869a"}
 HINT_BG = {"top": "#231b08", "normal": "#14161d", "zero": "#14161d", "none": "#14161d"}
+LOW_PCT = 1.0  # 选取率低于这个（显示成 0% 或 <1%）用低调的灰色铭牌
+SHOP_TOP_MIN = 10.0  # 商店装备：这一组里最高的选取率至少这么多才标 ★（都很低时标了也没意义）
+BASIS_LABEL = {"n5": "难5+", "win": "通关"}
 
 
 @dataclass
 class Hint:
-    rect: tuple  # 纪念品图标（含底板）的屏幕坐标 (x, y, w, h)
+    rect: tuple  # 图标的屏幕坐标 (x, y, w, h)：纪念品含底板；商店装备是认出的图标
     name: str
     cn: str
-    pct: float | None  # 难度 5+ 胜利构筑里的选取率（%）；没有数据时 None
-    top: bool = False  # 这一屏选取率最高（> 0）
+    pct: float | None  # 选取率（%），口径见 basis；没有数据时 None
+    top: bool = False  # 这一组里选取率最高（纪念品 > 0，商店装备 >= SHOP_TOP_MIN）
     approx: bool = False  # 用的是全英雄数据，或者该英雄样本少
-    where: str = "dialog"
+    where: str = "dialog"  # dialog / shop：纪念品；offer / limited：商店主商品 / 限时特惠装备
+    basis: str = "n5"  # n5：难度 5+ 胜利构筑（纪念品）；win：全服样本该英雄通关局（商店装备）
+    frame: tuple | None = None  # 这件商品同时画了关注金框 / 配件青框时，框窗口的 (X, Y, 宽, 高)：角标摆在框外
+    avoid: tuple = ()  # 角标不能压住的其他方框（别的商品图标和框），上方会压到时改放下方
 
 
 def pct_text(p: float | None) -> str:
@@ -1092,11 +1099,11 @@ def pct_text(p: float | None) -> str:
 
 
 def hint_text(h: Hint, star: bool = True) -> str:
-    """角标上的字：★ 难5+ 64% / 难5+ 33% / 难5+ ~12%（全英雄数据或样本少）/ 难5+ 无数据。"""
+    """角标上的字：★ 难5+ 64% / 难5+ ~12%（全英雄数据或样本少）/ 难5+ 无数据；商店装备是 ★ 通关 41% / 通关 ~18%。"""
     num = pct_text(h.pct)
     if h.approx and h.pct is not None:
         num = "~" + num
-    return ("★ " if star and h.top else "") + "难5+ " + num
+    return ("★ " if star and h.top else "") + BASIS_LABEL.get(h.basis, "难5+") + " " + num
 
 
 def hint_style(h: Hint) -> str:
@@ -1104,7 +1111,7 @@ def hint_style(h: Hint) -> str:
         return "none"
     if h.top:
         return "top"
-    return "zero" if h.pct <= 0 else "normal"
+    return "zero" if h.pct < LOW_PCT or h.approx else "normal"
 
 
 def plan_hints(found: list[SouvenirHit], pick_of, name_of=None, offset=(0, 0)) -> list[Hint]:
@@ -1119,12 +1126,59 @@ def plan_hints(found: list[SouvenirHit], pick_of, name_of=None, offset=(0, 0)) -
         x, y, w, hh = h.box
         out.append(Hint((x + offset[0], y + offset[1], w, hh), h.name, name_of(h.name) if name_of else h.name,
                         pct, False, approx, h.where))
-    for where in {h.where for h in out}:
-        group = [h for h in out if h.where == where and h.pct is not None]
+    _star(out, 0.0)
+    return out
+
+
+def _star(hints: list, floor: float) -> None:
+    """每组（where 相同）里选取率最高、且不低于 floor 的标 ★；并列最高的都标。"""
+    for where in {h.where for h in hints}:
+        group = [h for h in hints if h.where == where and h.pct is not None]
         top = max((h.pct for h in group), default=0.0)
-        if top > 0:
+        if top > 0 and top >= floor:
             for h in group:
                 h.top = h.pct >= top - 0.05
+
+
+def _near_rect(a: tuple, b: tuple, tol: float = 0.5) -> bool:
+    return all(abs(p - q) <= tol for p, q in zip(a, b))
+
+
+def plan_shop_hints(offers: list[Offer], pick_of, name_of=None, offset=(0, 0), marks=(), kind_of=None,
+                    skipped: list | None = None) -> list[Hint]:
+    """商店主商品（每栏顶上的成品）和右边限时特惠装备 → 通关局选取率角标。配件行不贴，免得商店里贴满杂音。
+    pick_of(物品名) → metastats.item 的结果（win_pct、scope、low_sample）；没有记录（没收录的基础散件）时跳过不贴。
+    纪念品（kind_of 返回 souvenir）由纪念品角标负责，这里跳过；买过、变暗的限时特惠也跳过。
+    offset 是游戏客户区左上角的屏幕坐标；marks 是同一帧要画的框（屏幕坐标）：画了框的商品，角标摆在框外面。
+    ★ 主商品和限时特惠分开比：各组最高且 >= SHOP_TOP_MIN 的标，并列的都标。skipped 不为 None 时记下跳过的物品名。"""
+    ref = scene_tone(offers)
+    ox, oy = offset
+    frames = [(m.rect, frame_geometry(m.rect, m.kind)[:4]) for m in marks]
+    avoid = [f for _, f in frames]
+    for o in offers:
+        avoid.append((o.rect[0] + ox, o.rect[1] + oy, o.rect[2], o.rect[3]))
+        avoid += [(r.rect[0] + ox, r.rect[1] + oy, r.rect[2], r.rect[3]) for r in o.rows]
+    out = []
+    for o in offers:
+        if o.kind not in ("offer", "limited"):
+            continue
+        if (kind_of and kind_of(o.name) == "souvenir") or (o.kind == "limited" and faded(o, ref)):
+            if skipped is not None:
+                skipped.append(o.name)
+            continue
+        p = pick_of(o.name) or {}
+        pct = p.get("win_pct")
+        if not isinstance(pct, (int, float)):
+            if skipped is not None:
+                skipped.append(o.name)
+            continue
+        rect = (o.rect[0] + ox, o.rect[1] + oy, o.rect[2], o.rect[3])
+        frame = next((f for r, f in frames if _near_rect(r, rect)), None)
+        mine = (rect, frame)
+        out.append(Hint(rect, o.name, name_of(o.name) if name_of else o.name, float(pct), False,
+                        p.get("scope") == "global" or bool(p.get("low_sample")), o.kind, "win", frame,
+                        tuple(a for a in avoid if a not in mine)))
+    _star(out, SHOP_TOP_MIN)
     return out
 
 
@@ -1133,20 +1187,32 @@ def hint_font_px(box_h: float) -> int:
     return max(11, int(round(box_h * 0.2)))
 
 
-def hint_geometry(box: tuple, bw: int, bh: int, clip: tuple | None = None) -> tuple[int, int, bool]:
-    """角标窗口 (X, Y, 在上面?)：摆在图标正上方外侧，留出缝隙，绝不盖住图标（也不会被下一帧截进比对的区域）；
-    上面超出游戏画面顶边时退到图标下方。clip 是游戏客户区 (x, y, 宽, 高)，横向也收在里面。"""
+def _overlaps(a: tuple, b: tuple) -> bool:
+    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+
+
+def hint_geometry(box: tuple, bw: int, bh: int, clip: tuple | None = None, outer: tuple | None = None,
+                  avoid=()) -> tuple[int, int, bool]:
+    """角标窗口 (X, Y, 在上面?)：摆在图标正上方外侧，留出缝隙，绝不盖住图标（也不会被下一帧截进比对的区域）。
+    outer 是这件商品的框窗口 (X, Y, 宽, 高)（同时画了关注金框 / 配件青框时）：角标摆在框的外面，不压框线。
+    上面超出游戏画面顶边、或者会压到 avoid 里别的图标 / 框时，退到下方；下方也压到时仍放上方。
+    clip 是游戏客户区 (x, y, 宽, 高)，横向也收在里面。缝隙按图标大小算（1080p 3 像素起）。"""
     x, y, w, h = box
+    ux, uy, uw, uh = outer or box
     gap = max(3, int(round(h * 0.06)))
-    X = int(round(x + w / 2 - bw / 2))
-    Y = int(math.floor(y)) - gap - bh
-    above = True
+    X = int(round(ux + uw / 2 - bw / 2))
     if clip:
-        cx, cy, cw, ch = clip
-        X = max(cx, min(X, cx + cw - bw))
-        if Y < cy:
-            Y, above = int(math.ceil(y + h)) + gap, False
-    return X, Y, above
+        X = max(clip[0], min(X, clip[0] + clip[2] - bw))
+    up = int(math.floor(uy)) - gap - bh
+    down = int(math.ceil(uy + uh)) + gap
+
+    def blocked(Y):
+        return any(_overlaps((X, Y, bw, bh), a) for a in avoid)
+
+    above = not (clip and up < clip[1])
+    if above and blocked(up) and not blocked(down) and not (clip and down + bh > clip[1] + clip[3]):
+        above = False
+    return X, (up if above else down), above
 
 
 def hint_probe(X: int, Y: int, bw: int) -> tuple[int, int]:

@@ -1,5 +1,7 @@
 """后台读屏：Dota 2 在前台时，每隔半秒到一秒截一次游戏画面的几块，
   - 有关注的物品时认出商店里的商品，算出要画的框；
+  - 打开了「买装备时在商店里显示选取率」（默认开）且知道英雄时，同一帧里认出的主商品和限时特惠装备，
+    查本英雄的通关局选取率，算出要摆的角标（没关注任何装备也照常工作，不另外截屏）；
   - 打开了「选纪念品时显示选取率」（默认开）且知道英雄时，认出纪念品选项（事件 NPC 对话框、商店限时特惠），
     算出要摆的选取率角标。没关注任何装备也照常工作。
 
@@ -35,10 +37,12 @@ class ShopWatcher:
         self._clock = clock
         self.enabled = True  # 商店画框
         self.souvenir_enabled = True  # 纪念品选取率角标
+        self.pick_enabled = True  # 商店装备选取率角标
         self._lock = threading.Lock()
         self._want: tuple | None = None  # (needs, 成品候选, 限时特惠候选, 关注的和缺的)
         self._want_key = None
         self._sv: dict | None = None  # 本英雄的纪念品候选和选取率
+        self._npc: str | None = None  # 本英雄（查商店装备选取率用）
         self.marks: list[shopscan.Mark] = []  # 屏幕坐标
         self.hints: list[shopscan.Hint] = []  # 屏幕坐标
         self.rect: tuple | None = None  # 这些框和角标是按哪个游戏客户区 (x, y, 宽, 高) 算的
@@ -47,6 +51,7 @@ class ShopWatcher:
         self._last_sv_seen = 0.0
         self._last_offers: tuple | None = None
         self._last_sv_key: tuple | None = None
+        self._last_pick_key: tuple | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._err_logged = False
@@ -64,10 +69,12 @@ class ShopWatcher:
         limited = [x["name"] for x in (adv.get("limited") or {}).get("items") or []]
         prefer = frozenset(needs["watch"]) | frozenset(needs["part"])
         sv = self._souvenir_pool(adv) if hero else None
+        npc = (adv.get("hero") or {}).get("npc") if hero else None
         with self._lock:
             self._want_key = key
             self._want = (needs, names, limited, prefer)
             self._sv = sv
+            self._npc = npc
 
     def _souvenir_pool(self, adv: dict) -> dict:
         """纪念品候选：本英雄的主池 + 补充池（通常二三十个，快、不容易认错）；没有这个英雄的池时用全部纪念品。"""
@@ -140,17 +147,20 @@ class ShopWatcher:
     def step(self) -> float:
         """截一次屏、认一次商店和纪念品选项，返回下次之前要等多久。"""
         with self._lock:
-            want, sv = self._want, self._sv
+            want, sv, npc = self._want, self._sv, self._npc
         shop_on = bool(self.enabled and want and want[3] and want[1])  # 有关注的东西、知道英雄
         sv_on = bool(self.souvenir_enabled and sv and sv["names"])  # 知道英雄就行，不用关注装备
-        if not (shop_on or sv_on):
+        pick_on = bool(self.pick_enabled and want and want[1] and npc)  # 同上：知道英雄就认商店、贴选取率
+        if not (shop_on or sv_on or pick_on):
             self._publish([])
             self._sv_closed()
+            self._picks_closed()
             return INTERVAL_IDLE
         rect = self._foreground()
         if not screencap.usable(rect):  # 不在前台、最小化，或者窗口化时被拖得太小
             self._publish([])
             self._sv_closed()
+            self._picks_closed()
             return INTERVAL_IDLE
         rect = tuple(rect)
         if self.rect and rect != self.rect:
@@ -182,20 +192,33 @@ class ShopWatcher:
                 marks = [replace(m, rect=(m.rect[0] + x0, m.rect[1] + y0, m.rect[2], m.rect[3])) for m in planned]
             else:
                 marks = []
+            if pick_on:  # 同一帧认出的商品直接查选取率，不再截第二次
+                no_data: list = []
+                picks = shopscan.plan_shop_hints(offers, lambda n: self._item_pick(npc, n), self.cat.cn, (x0, y0),
+                                                 marks, self.cat.kind, no_data)
+                self._note_picks(picks, no_data)
+            else:
+                picks = []
         else:
-            marks = self.marks if shop_on and now - self._last_seen <= HOLD else []
+            held = now - self._last_seen <= HOLD
+            marks = self.marks if shop_on and held else []
+            picks = [h for h in self.hints if h.basis == "win"] if pick_on and held else []
             if not marks:
                 self._last_offers = None
+            if not picks:
+                self._picks_closed()
+        if not pick_on:
+            self._picks_closed()
 
         if found:
             self._last_sv_seen = now
             hints = shopscan.plan_hints(found, lambda n: self._pick(sv, n), self.cat.cn, (x0, y0))
             self._note_sv(hints, sv, rect, cost)
         else:
-            hints = self.hints if sv_on and now - self._last_sv_seen <= HOLD else []
+            hints = [h for h in self.hints if h.basis != "win"] if sv_on and now - self._last_sv_seen <= HOLD else []
             if not hints:
                 self._sv_closed()
-        self._publish(marks, rect, hints)
+        self._publish(marks, rect, picks + hints)
         return INTERVAL_OPEN if (offers or found) else INTERVAL_IDLE
 
     def _pick(self, sv: dict, name: str) -> dict | None:
@@ -203,6 +226,32 @@ class ShopWatcher:
         if p is None and getattr(self.cat, "meta", None):
             p = self.cat.meta.souvenir(sv["npc"], name)
         return p
+
+    def _item_pick(self, npc: str | None, name: str) -> dict | None:
+        meta = getattr(self.cat, "meta", None)
+        return meta.item(npc, name) if meta else None
+
+    def _picks_closed(self) -> None:
+        if self._last_pick_key is not None:
+            self._last_pick_key = None
+            self.log("商店选取率：商店关了，角标撤下")
+
+    def _note_picks(self, picks: list, no_data: list) -> None:
+        """商店里贴了哪些选取率角标，变了才记一行（位置抖动不算）。"""
+        key = tuple((h.where, h.name, h.pct, h.top) for h in picks)
+        if key == self._last_pick_key:
+            return
+        self._last_pick_key = key
+        cn = self.cat.cn
+
+        def one(h):
+            return f"{h.cn} {shopscan.hint_text(h)}" + ("（框外）" if h.frame else "")
+
+        main = "、".join(one(h) for h in picks if h.where == "offer") or "无"
+        lim = "、".join(one(h) for h in picks if h.where == "limited")
+        skip = "、".join(dict.fromkeys(cn(n) for n in no_data))
+        self.log(f"商店选取率：{main}" + (f"；限时特惠 {lim}" if lim else "") +
+                 (f"（没有选取率记录、不贴：{skip}）" if skip else ""))
 
     def _sv_closed(self) -> None:
         if self._last_sv_key is not None:
