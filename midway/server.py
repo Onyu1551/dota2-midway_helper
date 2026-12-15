@@ -189,11 +189,18 @@ class App:
                 "shop_marks": config.floater_flag(f, "shop_marks"),
                 "souvenir_hints": config.floater_flag(f, "souvenir_hints"),
                 "shop_pick_hints": config.floater_flag(f, "shop_pick_hints"),
+                # 悬浮窗大小（倍率，乘在系统 DPI 缩放上），悬浮窗每 0.25 秒看一次，改了立即生效
+                "float_scale": config.float_scale(f),
                 "shop_marks_available": self.shop_watch is not None}
 
     def set_settings(self, data: dict) -> dict:
         changes = {k: bool(data[k]) for k in ("only_with_dota", "click_through", "shop_marks", "souvenir_hints",
                                               "shop_pick_hints") if k in data}
+        if "float_scale" in data:
+            scale = config.clamp_float_scale(data["float_scale"])
+            if scale is None:
+                return {"ok": False, "error": "悬浮窗大小要是数字"}
+            changes["float_scale"] = scale  # 超出 80%~150% 的按边界保存
         if not changes:
             return {"ok": False, "error": "没有可改的设置"}
         self.update_config("floater", **changes)

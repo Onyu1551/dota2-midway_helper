@@ -50,6 +50,39 @@ class ConfigTest(unittest.TestCase):
                 self.assertTrue(config.ensure()["token"])
 
 
+class FloatScaleConfigTest(unittest.TestCase):
+    def test_default(self):
+        self.assertEqual(config.FLOAT_SCALE_DEFAULT, 1.0)
+        self.assertEqual(config.float_scale(None), 1.0)
+        self.assertEqual(config.float_scale({}), 1.0)
+        self.assertEqual(config.float_scale({"x": 1}), 1.0)
+
+    def test_clamp_to_range(self):
+        self.assertEqual(config.clamp_float_scale(0.8), 0.8)
+        self.assertEqual(config.clamp_float_scale(1.5), 1.5)
+        self.assertEqual(config.clamp_float_scale(0.5), 0.8)
+        self.assertEqual(config.clamp_float_scale(-3), 0.8)
+        self.assertEqual(config.clamp_float_scale(9), 1.5)
+        self.assertEqual(config.clamp_float_scale(1), 1.0)
+        self.assertEqual(config.clamp_float_scale(1.2345), 1.23)
+        self.assertEqual(config.clamp_float_scale(1.15 + 1e-12), 1.15)
+
+    def test_invalid_values(self):
+        for bad in (None, "1.2", True, False, float("nan"), float("inf"), [1.2], {"v": 1}):
+            self.assertIsNone(config.clamp_float_scale(bad), bad)
+            self.assertEqual(config.float_scale({"float_scale": bad}), 1.0, bad)
+
+    def test_saved_value_read_back_clamped(self):
+        self.assertEqual(config.float_scale({"float_scale": 1.35}), 1.35)
+        self.assertEqual(config.float_scale({"float_scale": 3}), 1.5)  # 手改 config.json 写大了
+        self.assertEqual(config.float_scale({"float_scale": 0.1}), 0.8)
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = os.path.join(d, "config.json")
+            with mock.patch.object(paths, "CONFIG_JSON", cfg_path), mock.patch.object(paths, "DATA_DIR", d):
+                config.save({"floater": {"float_scale": 1.25}})
+                self.assertEqual(config.float_scale(config.load()["floater"]), 1.25)
+
+
 class DisplayModeTest(unittest.TestCase):
     def write_video(self, steam, account, fullscreen, borderless, mtime):
         p = os.path.join(steam, "userdata", account, "570", "local", "cfg", "video.txt")

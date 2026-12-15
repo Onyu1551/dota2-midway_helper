@@ -2,11 +2,18 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 
 from . import gsi, paths
 
 DEFAULT_PORT = 3010
+# 悬浮窗大小（cfg["floater"]["float_scale"]）：玩家自己调的倍率，乘在系统 DPI 缩放上。
+# 圆标、面板、文字、图标、行距全部按这个倍率等比缩放
+FLOAT_SCALE_DEFAULT = 1.0
+FLOAT_SCALE_MIN = 0.8
+FLOAT_SCALE_MAX = 1.5
+FLOAT_SCALE_STEP = 0.05  # 详情页滑块和面板上 Ctrl+滚轮 每次调 5%
 # 悬浮窗设置（cfg["floater"]）里默认打开的开关：商店画框、选纪念品时在游戏里显示难度 5+ 选取率角标、
 # 买装备时在游戏商店里给主商品和限时特惠装备贴通关局选取率角标。三个开关各管各的
 FLOATER_DEFAULTS = {"shop_marks": True, "souvenir_hints": True, "shop_pick_hints": True}
@@ -15,6 +22,23 @@ FLOATER_DEFAULTS = {"shop_marks": True, "souvenir_hints": True, "shop_pick_hints
 def floater_flag(section: dict | None, key: str) -> bool:
     """悬浮窗设置里的一个开关；没设置过时用 FLOATER_DEFAULTS 里的默认值（其他开关默认关）。"""
     return bool((section or {}).get(key, FLOATER_DEFAULTS.get(key, False)))
+
+
+def clamp_float_scale(value) -> float | None:
+    """把悬浮窗大小限制到 FLOAT_SCALE_MIN ~ FLOAT_SCALE_MAX，保留两位小数。
+    不是数字（含布尔值、NaN、无穷大）时返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if not math.isfinite(value):
+        return None
+    return round(max(FLOAT_SCALE_MIN, min(value, FLOAT_SCALE_MAX)), 2)
+
+
+def float_scale(section: dict | None) -> float:
+    """悬浮窗设置里保存的悬浮窗大小；没设置过或写坏了时用默认值，超出范围的按边界算。"""
+    v = clamp_float_scale((section or {}).get("float_scale", FLOAT_SCALE_DEFAULT))
+    return FLOAT_SCALE_DEFAULT if v is None else v
 
 
 def load() -> dict:

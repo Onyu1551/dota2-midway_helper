@@ -323,7 +323,7 @@ class WatchSettingsServerTest(unittest.TestCase):
         # 商店画框、纪念品选取率角标、商店装备选取率角标默认打开；测试里没有读屏线程，所以标为不可用（详情页不显示这几个开关）
         self.assertEqual(body["settings"], {"only_with_dota": True, "click_through": False,
                                             "shop_marks": True, "souvenir_hints": True, "shop_pick_hints": True,
-                                            "shop_marks_available": False})
+                                            "float_scale": 1.0, "shop_marks_available": False})
         self.assertEqual(self.cfg["floater"], {"x": 1, "only_with_dota": True})  # 其他字段保留
         self.assertTrue(self.saved[-1]["floater"]["only_with_dota"])
         self.assertTrue(self.advice()["settings"]["only_with_dota"])
@@ -347,6 +347,31 @@ class WatchSettingsServerTest(unittest.TestCase):
         self.assertFalse(body["settings"]["shop_pick_hints"])
         post(self.base + "/api/settings", {"only_with_dota": False, "shop_marks": True, "souvenir_hints": True,
                                            "shop_pick_hints": True})
+
+    def test_float_scale_setting(self):
+        self.assertEqual(self.advice()["settings"]["float_scale"], 1.0)
+        _, body = post(self.base + "/api/settings", {"float_scale": 1.25})
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["settings"]["float_scale"], 1.25)
+        self.assertEqual(self.cfg["floater"]["float_scale"], 1.25)
+        self.assertEqual(self.saved[-1]["floater"]["float_scale"], 1.25)  # 持久化到 config.json
+        self.assertEqual(self.cfg["floater"]["x"], 1)  # 其他字段保留
+        self.assertEqual(self.advice()["settings"]["float_scale"], 1.25)
+        # 超出 80%~150% 的按边界保存
+        self.assertEqual(post(self.base + "/api/settings", {"float_scale": 3})[1]["settings"]["float_scale"], 1.5)
+        self.assertEqual(self.cfg["floater"]["float_scale"], 1.5)
+        self.assertEqual(post(self.base + "/api/settings", {"float_scale": 0.2})[1]["settings"]["float_scale"], 0.8)
+        # 不是数字：拒绝，原值不变
+        for bad in ("big", True, None, [1]):
+            _, body = post(self.base + "/api/settings", {"float_scale": bad})
+            self.assertFalse(body["ok"], bad)
+            self.assertEqual(self.cfg["floater"]["float_scale"], 0.8)
+        # 和开关一起改；手改 config.json 写坏了时按默认值显示
+        _, body = post(self.base + "/api/settings", {"float_scale": 1, "click_through": False})
+        self.assertEqual(body["settings"]["float_scale"], 1.0)
+        self.cfg["floater"]["float_scale"] = "oops"
+        self.assertEqual(self.advice()["settings"]["float_scale"], 1.0)
+        self.cfg["floater"] = {"x": 1}  # 还原，别影响同一个类里的其他测试
 
     def test_ready_antique_and_achievement_flag(self):
         with open(FIXTURE, encoding="utf-8") as f:

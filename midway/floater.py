@@ -31,14 +31,20 @@ C = {
     "tip": "#0c0f16", "tip_line": "#4f4122", "tip_glow": "#5a4820",
     "stat": "#9be2bf", "ab": "#d6c2ff", "hint": "#6b7385",
 }
-ITEM_ICON_H = 18  # 面板里物品图标的高度（逻辑像素）
-TIP_ICON_H = 36   # 数值卡片里的图标高度
-TIP_W = 300
+# 下面的尺寸是「系统缩放 100%、悬浮窗大小 100%」时的逻辑像素；实际像素 = 数值 × 系统 DPI 缩放 × 悬浮窗大小，
+# 圆标、面板、卡片、文字、图标、内边距和行距全部乘同一个倍率，调大调小时整体等比变化
+ITEM_ICON_H = 22  # 面板里物品图标的高度
+TIP_ICON_H = 44   # 数值卡片里的图标高度
+TIP_W = 360
 RING = {"wait": "#5a6274", "menu": "#3d8f6a", "live": "#4fd198", "manual": "#6cb8f6"}  # 圆标内层状态亮环
 KEY = "#ff00fe"  # 透明色：Windows 下这个颜色的像素完全透明，圆标四角不会挡住游戏
-ICON = 52  # 图标直径（逻辑像素，会按系统缩放放大）
-PANEL_W = 360
-MAX_PANEL_RATIO = 0.7  # 面板最高占屏幕工作区的比例，超出部分用滚轮滚动
+ICON = 56  # 圆标直径
+PANEL_W = 440  # 最长的英雄名 + 金钱 + 四个按钮刚好排一行
+MAX_PANEL_RATIO = 0.78  # 面板最高占屏幕工作区的比例，超出部分用滚轮滚动
+# 字号（磅，系统缩放 100% 时 1 磅 = 4/3 像素）。创建字体时换算成负数字号（像素）：进程开了 Per-Monitor V2，
+# Tk 的正数磅值按启动时的 DPI 换算、而且只能取整数磅，乘上 0.85、1.35 这类倍率后会和框的大小对不上；
+# 负数像素字号和 px() 用同一个倍率、同一种取整，字和框一起变
+FONT_PT = {"body": 11, "bold": 11, "head": 12, "num": 16, "char": 15, "tiny": 8}
 FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
 # 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
 WINDOW_NAME = "MidwayHelperFloat"
@@ -48,6 +54,32 @@ FOLLOW_EVERY = 2.0  # 没拖过圆标时，多久看一次游戏窗口挪没挪
 
 def _hex(rgb) -> str:
     return "#%02x%02x%02x" % tuple(rgb)
+
+
+def font_px(pt: float, scale: float) -> int:
+    """FONT_PT 里的磅数在总倍率 scale（系统 DPI 缩放 × 悬浮窗大小）下的 Tk 字号：负数 = 物理像素。"""
+    return -max(1, int(round(pt * 4 / 3 * scale)))
+
+
+def metrics(dpi_scale: float, user_scale: float) -> dict:
+    """悬浮窗各部分在给定系统 DPI 缩放和悬浮窗大小下的实际像素尺寸。纯函数，便于测试。"""
+    s = dpi_scale * user_scale
+
+    def px(v):
+        return int(round(v * s))
+
+    return {"scale": s, "icon": px(ICON), "panel_w": px(PANEL_W), "tip_w": px(TIP_W),
+            "item_icon": px(ITEM_ICON_H), "tip_icon": px(TIP_ICON_H),
+            "fonts": {k: font_px(v, s) for k, v in FONT_PT.items()}}
+
+
+def rescaled_position(pos, old_size: int, new_size: int, area_of, screen) -> tuple[int, int]:
+    """圆标改大小后的新位置：圆心不动，再往里挪到整个圆标都在那块显示器的工作区里。
+    area_of(x, y)：那个点所在显示器的工作区 (左, 上, 右, 下)，拿不到时按主屏 screen (宽, 高) 算。"""
+    cx, cy = pos[0] + old_size / 2, pos[1] + old_size / 2
+    x, y = int(round(cx - new_size / 2)), int(round(cy - new_size / 2))
+    left, top, right, bottom = area_of(int(cx), int(cy)) or (0, 0, screen[0], screen[1])
+    return int(max(left, min(x, right - new_size))), int(max(top, min(y, bottom - new_size)))
 
 
 MARK_COLOR = {k: _hex(v) for k, v in shopscan.MARK_RGB.items()}  # 商店里的框：金色 = 关注的物品，青色 = 路线上还缺的
@@ -510,7 +542,11 @@ class Floater:
         self.root = tk.Tk(className=WINDOW_NAME)
         self.root.withdraw()
         self.root.title(WINDOW_NAME)
-        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        # 系统 DPI 缩放（Per-Monitor V2 下 Tk 按启动时主屏的 DPI 算：100% → 1.0，150% → 1.5），
+        # 再乘玩家在「悬浮窗设置」里调的悬浮窗大小
+        self.dpi_scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        self.user_scale = config.float_scale(f0)
+        self.scale = self.dpi_scale * self.user_scale
         self.panel_open = False
         self.icon_hwnd = self.panel_hwnd = None
         self._stop = False
@@ -556,11 +592,18 @@ class Floater:
         fam = next((f for f in FONTS if f in fams), "TkDefaultFont")
         self.font_family = fam
 
-        def mk(size, weight="normal"):
-            return tkfont.Font(root=self.root, family=fam, size=size, weight=weight)
+        def mk(key, weight="normal"):
+            return tkfont.Font(root=self.root, family=fam, size=font_px(FONT_PT[key], self.scale), weight=weight)
 
-        self.f_body, self.f_bold, self.f_head = mk(9), mk(9, "bold"), mk(10, "bold")
-        self.f_num, self.f_char, self.f_tiny = mk(15, "bold"), mk(14, "bold"), mk(7)
+        self._fonts = {"body": mk("body"), "bold": mk("bold", "bold"), "head": mk("head", "bold"),
+                       "num": mk("num", "bold"), "char": mk("char", "bold"), "tiny": mk("tiny")}
+        self.f_body, self.f_bold, self.f_head = self._fonts["body"], self._fonts["bold"], self._fonts["head"]
+        self.f_num, self.f_char, self.f_tiny = self._fonts["num"], self._fonts["char"], self._fonts["tiny"]
+
+    def _apply_fonts(self):
+        """按当前倍率改字号。Tk 的命名字体改了以后，所有用它的控件、标签样式和画布文字自动跟着变。"""
+        for key, f in self._fonts.items():
+            f.configure(size=font_px(FONT_PT[key], self.scale))
 
     def _build_icon(self):
         r = self.root
@@ -573,19 +616,19 @@ class Floater:
             r.attributes("-transparentcolor", KEY)
         cv = self.cv = tk.Canvas(r, width=size, height=size, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
         cv.pack()
-        # 双环徽章：外层极暗护边（亮背景上不吃色）+ 内层状态亮环，中间深黑曜石底
-        g, ring = self.px(1), max(2, self.px(2.5))
-        self._guard = cv.create_oval(g, g, size - g, size - g, fill=C["edge"], outline="")
-        m = g + self.px(1.5) + ring / 2
-        self._oval = cv.create_oval(m, m, size - m, size - m, fill=C["icon"], outline=RING["wait"], width=ring)
-        self._t_main = cv.create_text(size / 2, size / 2, text="迷", fill=C["dim"], font=self.f_char)
-        self._t_sub = cv.create_text(size / 2, size * 0.74, text="", fill=C["text"], font=self.f_tiny)
+        # 双环徽章：外层极暗护边（亮背景上不吃色）+ 内层状态亮环，中间深黑曜石底。坐标在 _layout_icon 里按倍率算
+        self._guard = cv.create_oval(0, 0, 1, 1, fill=C["edge"], outline="")
+        self._oval = cv.create_oval(0, 0, 1, 1, fill=C["icon"], outline=RING["wait"])
+        self._t_main = cv.create_text(0, 0, text="迷", fill=C["dim"], font=self.f_char)
+        self._t_sub = cv.create_text(0, 0, text="", fill=C["text"], font=self.f_tiny)
+        self._layout_icon()
         cv.bind("<ButtonPress-1>", self._press)
         cv.bind("<B1-Motion>", self._motion)
         cv.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=True))
         cv.bind("<ButtonRelease-3>", lambda e: self.toggle())
         cv.bind("<Enter>", lambda e: self._set_hover(True))
         cv.bind("<Leave>", lambda e: self._set_hover(False))
+        cv.bind("<Control-MouseWheel>", self._wheel_scale)
         x, y = self._initial_pos(size)
         # 图标位置以这里记录的为准：geometry() 改位置后 winfo_x() 要等窗口系统处理完才会更新
         self._pos = (x, y)
@@ -593,6 +636,18 @@ class Floater:
         r.deiconify()
         r.update_idletasks()
         self.icon_hwnd = overlay.make_overlay_window(r)
+
+    def _layout_icon(self):
+        """圆标画布大小、两层圆环和文字位置（随倍率变）。"""
+        cv, size = self.cv, self.px(ICON)
+        cv.configure(width=size, height=size)
+        g, ring = self.px(1), max(2, self.px(2.5))
+        cv.coords(self._guard, g, g, size - g, size - g)
+        m = g + self.px(1.5) + ring / 2
+        cv.coords(self._oval, m, m, size - m, size - m)
+        cv.itemconfigure(self._oval, width=ring)
+        cv.coords(self._t_main, size / 2, size / 2)
+        cv.coords(self._t_sub, size / 2, size * 0.74)
 
     def _build_panel(self):
         p = self.panel = tk.Toplevel(self.root)
@@ -612,21 +667,23 @@ class Floater:
         bar.pack(fill="x")
         tk.Frame(inner, bg=C["head_line"], height=1).pack(fill="x")
         head = self.head = tk.Frame(bar, bg=C["head"], cursor="fleur")
-        head.pack(fill="x", padx=self.px(10), pady=(self.px(6), self.px(6)))
+        head.pack(fill="x")
         self.l_hero = tk.Label(head, text="", font=self.f_head, fg=C["text"], bg=C["head"], anchor="w")
-        self.l_hero.pack(side="left")
         self.l_gold = tk.Label(head, text="", font=self.f_bold, fg=C["gold"], bg=C["head"])
-        self.l_gold.pack(side="left", padx=(self.px(6), 0))
+        # 按钮先摆：标题栏放不下时，挤的是左边的英雄名，按钮不会被裁掉
+        self._head_btns = []
         for text, cmd in (("退出", self._quit), ("收起", self.toggle), ("详情", self._details),
                           ("穿透", lambda: self.set_click_through(True))):
             b = tk.Label(head, text=text, font=self.f_body, fg=C["dim"], bg=C["btn"], cursor="hand2",
-                         padx=self.px(7), pady=self.px(1), highlightthickness=1, highlightbackground=C["line"],
-                         highlightcolor=C["line"])
-            b.pack(side="right", padx=(self.px(4), 0))
+                         highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["line"])
+            b.pack(side="right")
+            self._head_btns.append(b)
             b.bind("<ButtonRelease-1>", lambda e, c=cmd: c())
             b.bind("<Enter>", lambda e, w=b: w.configure(fg=C["text"], bg=C["btn_hover"],
                                                         highlightbackground=C["gold"]))
             b.bind("<Leave>", lambda e, w=b: w.configure(fg=C["dim"], bg=C["btn"], highlightbackground=C["line"]))
+        self.l_hero.pack(side="left")
+        self.l_gold.pack(side="left")
         # 拖动面板标题栏也能移动（图标跟着走）
         for w in (bar, head, self.l_hero, self.l_gold):
             w.bind("<ButtonPress-1>", self._press)
@@ -634,25 +691,27 @@ class Floater:
             w.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=False))
 
         t = self.txt = tk.Text(inner, wrap="word", font=self.f_body, bg=C["bg"], fg=C["text"], bd=0,
-                               highlightthickness=0, padx=self.px(11), pady=self.px(3), cursor="arrow",
-                               spacing1=self.px(2), spacing3=self.px(1), takefocus=0,
+                               highlightthickness=0, cursor="arrow", takefocus=0,
                                selectbackground=C["bg"], inactiveselectbackground=C["bg"])
-        t.pack(fill="both", expand=True, pady=(self.px(4), self.px(6)))
+        t.pack(fill="both", expand=True)
         for tag, opts in {
             "name": {"font": self.f_bold, "foreground": C["text"]},
             "dim": {"foreground": C["dim"]}, "gold": {"foreground": C["gold"]},
             "ok": {"foreground": C["ok"]}, "bad": {"foreground": C["bad"]},
             "warn": {"foreground": C["warn"]}, "info": {"foreground": C["info"]}, "aug": {"foreground": C["aug"]},
-            "note": {"foreground": C["note_fg"], "background": C["note_bg"], "spacing1": self.px(3),
-                     "spacing3": self.px(3)},
-            "entry": {"lmargin2": self.px(12)},
+            "note": {"foreground": C["note_fg"], "background": C["note_bg"]},
+            "entry": {},
         }.items():
             t.tag_configure(tag, **opts)
         for tag, color in (("h_ok", C["ok"]), ("h_warn", C["warn"]), ("h_info", C["info"]), ("h_aug", C["aug"]),
                            ("h_star", C["gold"])):
-            t.tag_configure(tag, font=self.f_bold, foreground=color, spacing1=self.px(9), spacing3=self.px(1))
+            t.tag_configure(tag, font=self.f_bold, foreground=color)
+        self._layout_panel()
         for seq in ("<Button-1>", "<B1-Motion>", "<Double-1>", "<Triple-1>"):
             t.bind(seq, lambda e: "break")  # 只读展示，禁止选中文字
+        # 面板上按住 Ctrl 滚滚轮：调悬浮窗大小（不按 Ctrl 时照常滚动内容）
+        for w in (bar, head, self.l_hero, self.l_gold, t, *self._head_btns):
+            w.bind("<Control-MouseWheel>", self._wheel_scale)
         # 面板第一次显示时文字区的实际宽度要等窗口真正铺开后才确定，宽度变化时重新量高度
         self._text_w = 0
         t.bind("<Configure>", self._on_text_configure)
@@ -665,6 +724,22 @@ class Floater:
         t.tag_bind("item", "<ButtonRelease-3>", self._toggle_watch_at)
         t.configure(state="disabled")
 
+    def _layout_panel(self):
+        """面板里随倍率变的内边距、按钮留白、行距和缩进。"""
+        px = self.px
+        self.head.pack_configure(padx=px(10), pady=(px(6), px(6)))
+        self.l_gold.pack_configure(padx=(px(6), 0))
+        for b in self._head_btns:
+            b.configure(padx=px(7), pady=px(1))
+            b.pack_configure(padx=(px(4), 0))
+        t = self.txt
+        t.configure(padx=px(11), pady=px(3), spacing1=px(2), spacing3=px(1))
+        t.pack_configure(pady=(px(4), px(6)))
+        t.tag_configure("note", spacing1=px(3), spacing3=px(3))
+        t.tag_configure("entry", lmargin2=px(12))
+        for tag in ("h_ok", "h_warn", "h_info", "h_aug", "h_star"):
+            t.tag_configure(tag, spacing1=px(9), spacing3=px(1))
+
     def _build_tip(self):
         tp = self.tip = tk.Toplevel(self.root)
         tp.withdraw()
@@ -675,23 +750,24 @@ class Floater:
         tp.configure(bg=C["edge"])
         frame = tk.Frame(tp, bg=C["tip_line"])
         frame.pack(fill="both", expand=True, padx=1, pady=1)
-        tk.Frame(frame, bg=C["tip_glow"], height=self.px(2)).pack(fill="x", padx=1, pady=(1, 0))
+        self.tip_glow = tk.Frame(frame, bg=C["tip_glow"], height=self.px(2))
+        self.tip_glow.pack(fill="x", padx=1, pady=(1, 0))
         t = self.tip_txt = tk.Text(frame, wrap="word", font=self.f_body, bg=C["tip"], fg=C["text"], bd=0,
-                                   highlightthickness=0, padx=self.px(11), pady=self.px(8), cursor="arrow",
-                                   spacing1=self.px(1), spacing3=self.px(1), takefocus=0, width=1, height=1)
+                                   highlightthickness=0, cursor="arrow", takefocus=0, width=1, height=1)
         t.pack(fill="both", expand=True, padx=1, pady=(0, 1))
         for tag, opts in {
             "t_name": {"font": self.f_head, "foreground": C["text"]},
             "t_sub": {"foreground": C["gold"]},
             "t_v": {"font": self.f_bold, "foreground": C["stat"]},
-            "t_ab": {"font": self.f_bold, "foreground": C["ab"], "spacing1": self.px(6)},
+            "t_ab": {"font": self.f_bold, "foreground": C["ab"]},
             "t_val": {"font": self.f_bold, "foreground": "#ffffff"},
             "t_dim": {"foreground": C["dim"]},
             "t_hint": {"foreground": C["hint"]},
             "t_pick": {"foreground": C["info"]},
-            "t_gap": {"spacing1": self.px(6)},
+            "t_gap": {},
         }.items():
             t.tag_configure(tag, **opts)
+        self._layout_tip()
         self._tip_w = 0
         t.bind("<Configure>", self._on_tip_configure)
         t.configure(state="disabled")
@@ -702,6 +778,69 @@ class Floater:
         tp.update_idletasks()
         self.tip_hwnd = overlay.make_overlay_window(tp)
         tp.withdraw()
+
+    def _layout_tip(self):
+        """数值卡片里随倍率变的内边距和行距。"""
+        px = self.px
+        self.tip_glow.configure(height=px(2))
+        t = self.tip_txt
+        t.configure(padx=px(11), pady=px(8), spacing1=px(1), spacing3=px(1))
+        t.tag_configure("t_ab", spacing1=px(6))
+        t.tag_configure("t_gap", spacing1=px(6))
+
+    # ---------------------------------------------------------------- 悬浮窗大小
+    def set_scale(self, user_scale) -> bool:
+        """把悬浮窗大小改成 user_scale（80%~150%），不用重启：字号、图标、圆标、面板和卡片的尺寸、
+        内边距、行距全部按新的 系统 DPI 缩放 × 悬浮窗大小 重算，面板开着时立刻按新尺寸重排。没变时返回 False。"""
+        s = config.clamp_float_scale(user_scale)
+        if s is None or s == self.user_scale:
+            return False
+        old = self.px(ICON)
+        self.user_scale, self.scale = s, self.dpi_scale * s
+        self._hide_tip()
+        self._apply_fonts()
+        self._images.clear()  # 图标按像素高度缓存，换了倍率要按新尺寸重新生成
+        self._layout_icon()
+        self._layout_panel()
+        self._layout_tip()
+        size = self.px(ICON)
+        screen = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        if self._follow:  # 没拖过：仍然贴着游戏画面右边缘
+            pos = initial_position(None, size, self.px(16), self._followed_rect, overlay.work_area,
+                                   overlay.point_visible, screen)
+        else:  # 拖过：圆心不动，整个圆标保持在工作区里
+            pos = rescaled_position(self._pos, old, size, overlay.work_area, screen)
+        self._pos = pos
+        self.root.geometry(f"{size}x{size}+{pos[0]}+{pos[1]}")
+        if self._view and self._flash_left <= 0:
+            self._paint_icon(self._view)
+        self._tip_h = self.px(120)
+        self.tip.geometry(f"{self._tip_w_px()}x{self._tip_h}")
+        self._panel_h = self.px(160)
+        if self.panel_open and self._visible():
+            self._render_panel()  # 按新字号重排内容，量出新高度，重新摆放
+        self.log(f"悬浮窗大小改为 {round(s * 100)}%（总缩放 {self.scale:.2f}）")
+        return True
+
+    def _wheel_scale(self, e):
+        """按住 Ctrl 滚滚轮：每格 ±5%，并保存到设置（详情页的滑块同步显示）。"""
+        step = config.FLOAT_SCALE_STEP if e.delta > 0 else -config.FLOAT_SCALE_STEP
+        s = config.clamp_float_scale(round(self.user_scale + step, 2))
+        if self.set_scale(s):
+            fn = getattr(self.app, "set_settings", None)
+            if fn and getattr(self.app, "cfg", None) is self.cfg:
+                fn({"float_scale": s})
+            else:
+                self._save(float_scale=s)
+        return "break"
+
+    def _panel_w_px(self) -> int:
+        left, _, right, _ = self._area()
+        return max(self.px(200), min(self.px(PANEL_W), right - left))
+
+    def _tip_w_px(self) -> int:
+        left, _, right, _ = self._area()
+        return max(self.px(160), min(self.px(TIP_W), right - left))
 
     def _dota_rect(self):
         """游戏客户区（不在前台也算）；没开游戏、最小化时为 None。"""
@@ -962,7 +1101,7 @@ class Floater:
 
     def _place_tip(self, y_root: int):
         self._tip_y = y_root
-        w, h = self.px(TIP_W), self._tip_h
+        w, h = self._tip_w_px(), self._tip_h
         panel_x, panel_w = self.panel.winfo_rootx(), self.panel.winfo_width()
         left, top, right, bottom = self._area()
         gap = self.px(6)
@@ -981,7 +1120,7 @@ class Floater:
     def _fit_panel(self):
         """按内容调整面板高度：先按固定宽度排版，再量出文字实际占用的像素高度。"""
         p, t = self.panel, self.txt
-        p.geometry(f"{self.px(PANEL_W)}x{self._panel_h}")
+        p.geometry(f"{self._panel_w_px()}x{self._panel_h}")
         p.update_idletasks()
         try:
             t.tk.call(t._w, "sync")
@@ -1008,7 +1147,7 @@ class Floater:
         return overlay.work_area(cx, cy) or (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
 
     def _place_panel(self):
-        s, w, h = self.px(ICON), self.px(PANEL_W), self._panel_h
+        s, w, h = self.px(ICON), self._panel_w_px(), self._panel_h
         ix, iy = self._pos
         left, top, right, bottom = self._area()
         gap = self.px(6)
@@ -1273,6 +1412,8 @@ class Floater:
         now = time.time()
         try:
             f = self.cfg.get("floater") or {}
+            if config.float_scale(f) != self.user_scale:  # 详情页拖了「悬浮窗大小」滑块
+                self.set_scale(config.float_scale(f))
             if bool(f.get("click_through")) != self._click_through:  # 详情页改了设置
                 self.set_click_through(bool(f.get("click_through")), save=False)
             auto = False
