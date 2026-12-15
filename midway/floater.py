@@ -17,7 +17,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from . import hotkeys, overlay, screencap, shopscan
+from . import config, hotkeys, overlay, screencap, shopscan
 from .itemstats import VAL_CLOSE, VAL_OPEN
 
 C = {
@@ -53,6 +53,7 @@ MARK_CHECK_DELAY = 400  # 框摆出来多少毫秒后截屏核对一次
 MARK_POOL = 8  # 先建好的框窗口数；第一次显示窗口时可能抢一下焦点，所以不在游戏里临时建
 # 不用的框挪到这里。不能用 -32000：Windows 把最小化的窗口放在那个位置，Tk 会当成最小化，之后就挪不回来了
 OFFSCREEN = "+-20000+-20000"
+HINT_POOL = 6  # 先建好的纪念品选取率角标窗口数（三选一，偶尔四个，再加商店限时特惠）
 
 
 def _fmt(n) -> str:
@@ -384,6 +385,102 @@ class ShopMarks:
         overlay.keep_topmost(overlay.root_hwnd(top))
 
 
+class SouvenirBadges:
+    """选纪念品时摆在每个候选纪念品正上方的选取率角标。每个角标是一个小窗口，窗口样式和悬浮圆标完全一样
+    （置顶、不抢焦点、不进任务栏，见 overlay.make_overlay_window；不加整窗穿透、不排除截屏，免得 4K 无边框下看不见）。
+    窗口先建好放在池子里，平时挪到屏幕外面：在游戏里临时建窗、反复隐藏再显示，Tk 可能会把它激活，抢走键盘焦点。
+    角标只摆在图标外面（上方，放不下时下方），不挡图标、不挡点卡片，也不会被下一帧截进比对的区域。"""
+
+    def __init__(self, root, family: str, pool: int = HINT_POOL):
+        self.root = root
+        self.family = family
+        self._fonts: dict[int, tkfont.Font] = {}
+        self.wins: list[dict] = [self._make() for _ in range(pool)]
+        self._shown: list | None = None
+        self.placed: list[tuple] = []  # 摆出来的 (X, Y, 宽, 高, 样式)，截屏核对用
+
+    def _make(self) -> dict:
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.title(WINDOW_NAME)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.configure(bg=C["bg"])
+        cv = tk.Canvas(top, bg=C["bg"], highlightthickness=0, bd=0, width=10, height=10)
+        cv.pack(fill="both", expand=True)
+        top.geometry("10x10" + OFFSCREEN)
+        top.deiconify()
+        top.update_idletasks()
+        overlay.make_overlay_window(top)
+        return {"top": top, "cv": cv, "geo": None}
+
+    def font(self, px: int) -> tkfont.Font:
+        if px not in self._fonts:  # 负数字号 = 像素（进程按显示器 DPI 感知，像素就是物理像素）
+            self._fonts[px] = tkfont.Font(root=self.root, family=self.family, size=-px, weight="bold")
+        return self._fonts[px]
+
+    def layout(self, h, clip) -> tuple:
+        """角标的 (X, Y, 宽, 高, 文字, 样式, 字号)：字号跟着图标大小走，宽高按文字量出来。"""
+        px = shopscan.hint_font_px(h.rect[3])
+        f = self.font(px)
+        text = shopscan.hint_text(h)
+        padx, pady = max(4, round(px * 0.45)), max(1, round(px * 0.15))
+        bw = f.measure(text) + 2 * padx
+        bh = f.metrics("linespace") + 2 * pady
+        X, Y, _ = shopscan.hint_geometry(h.rect, bw, bh, clip)
+        return X, Y, bw, bh, text, shopscan.hint_style(h), px
+
+    def shown(self) -> int:
+        return sum(1 for w in self.wins if w["geo"] is not None)
+
+    def describe(self) -> str:
+        w = next((w for w in self.wins if w["geo"] is not None), None)
+        if w is None:
+            return "没有摆出来的角标"
+        hwnd = overlay.root_hwnd(w["top"])
+        above = overlay.z_above(hwnd, overlay.foreground_dota())
+        where = {True: "在游戏窗口上面", False: "被游戏窗口压在下面", None: "游戏不在前台"}[above]
+        return f"角标窗口 {overlay.describe_window(hwnd)}，{where}"
+
+    def show(self, hints, clip=None) -> None:
+        key = [(h.name, h.top, h.pct, h.approx, tuple(int(round(v)) for v in h.rect)) for h in hints] + [clip]
+        if key == self._shown:
+            return
+        self._shown = key
+        while len(self.wins) < len(hints):
+            self.wins.append(self._make())
+        self.placed = [self._place(w, h, clip) for w, h in zip(self.wins, hints)]
+        for w in self.wins[len(hints):]:
+            if w["geo"] is not None:
+                w["geo"] = None
+                w["top"].geometry("10x10" + OFFSCREEN)
+
+    def clear(self) -> None:
+        self.show([])
+
+    def keep_on_top(self) -> None:
+        for w in self.wins:
+            if w["geo"] is not None:
+                overlay.keep_topmost(overlay.root_hwnd(w["top"]))
+
+    def _place(self, w: dict, h, clip) -> tuple:
+        X, Y, bw, bh, text, style, px = self.layout(h, clip)
+        geo = (X, Y, bw, bh, text, style)
+        if w["geo"] != geo:
+            top, cv = w["top"], w["cv"]
+            t = max(1, round(px / 9)) + (1 if style == "top" else 0)  # 最高的那个边框粗一点、金色
+            cv.configure(width=bw, height=bh)
+            cv.delete("all")
+            cv.create_rectangle(0, 0, bw, bh, fill=_hex(shopscan.HINT_RGB[style]), outline="")
+            cv.create_rectangle(t, t, bw - t, bh - t, fill=shopscan.HINT_BG[style], outline="")
+            cv.create_text(bw / 2, bh / 2, text=text, fill=shopscan.HINT_FG[style], font=self.font(px))
+            top.geometry(f"{bw}x{bh}+{X}+{Y}")
+            top.update_idletasks()  # 先让新位置生效再调层级（同 ShopMarks._place）
+            w["geo"] = geo
+            overlay.keep_topmost(overlay.root_hwnd(top))
+        return X, Y, bw, bh, style
+
+
 class Floater:
     def __init__(self, app, open_details, cfg: dict, save_cfg=None, log=print, use_hotkeys: bool = True):
         overlay.set_dpi_aware()
@@ -431,9 +528,12 @@ class Floater:
         # 商店读屏（app.shop_watch 由 run.py 设置）：给关注的物品和缺的配件在游戏商店里画框
         self.shop = getattr(app, "shop_watch", None)
         self.marks = ShopMarks(self.root) if self.shop is not None else None
+        # 同一个读屏线程还认纪念品选项：在每个候选纪念品上方摆难度 5+ 选取率角标
+        self.badges = SouvenirBadges(self.root, self.font_family) if self.shop is not None else None
         self._marks_state = None
         self._marks_raised = 0.0
         self._marks_checked: tuple | None = None
+        self._hints_checked: tuple | None = None
         self.hk = hotkeys.Hotkeys(cfg.get("hotkeys"), log=log) if use_hotkeys else None
         if self.hk and hasattr(app, "hotkeys"):
             app.hotkeys = self.hk.status
@@ -445,6 +545,7 @@ class Floater:
     def _init_fonts(self):
         fams = set(tkfont.families(self.root))
         fam = next((f for f in FONTS if f in fams), "TkDefaultFont")
+        self.font_family = fam
 
         def mk(size, weight="normal"):
             return tkfont.Font(root=self.root, family=fam, size=size, weight=weight)
@@ -1052,27 +1153,58 @@ class Floater:
             self._render_panel()
 
     def _sync_marks(self, f: dict, now: float):
-        """把读屏的结果画到游戏上。关掉设置、按快捷键隐藏、切出游戏时立刻撤掉框。"""
-        on = bool(f.get("shop_marks", True)) and not self._hidden_user
-        self.shop.enabled = on
+        """把读屏的结果（商店框、纪念品选取率角标）画到游戏上。关掉设置、按快捷键隐藏、切出游戏时立刻撤掉。"""
+        on = config.floater_flag(f, "shop_marks") and not self._hidden_user
+        sv_on = config.floater_flag(f, "souvenir_hints") and not self._hidden_user
+        self.shop.enabled, self.shop.souvenir_enabled = on, sv_on
         ver, marks = self.shop.snapshot()
-        if marks and on and overlay.IS_WIN:
+        hver, hints = self.shop.hint_snapshot()
+        clip = self.shop.rect
+        if (marks or hints) and overlay.IS_WIN and (on or sv_on):
             # 读屏线程最多一秒后才发现切出了游戏、或者窗口化时游戏窗口被拖走 / 改了大小，这里先撤，不留在旧位置
             fg = overlay.foreground_dota()
             if fg is None or self.shop.stale(screencap.client_rect(fg)):
-                on = False
-        state = (ver, on)
+                on = sv_on = False
+        state = (ver, on, hver, sv_on)
         if state != self._marks_state:
             self._marks_state = state
             self.marks.show(marks if on else [])
-            if on and marks:
+            self.badges.show(hints if sv_on else [], clip)
+            if (on and marks) or (sv_on and hints):
                 self._marks_raised = now
+            if on and marks:
                 self.root.after(MARK_CHECK_DELAY, lambda ms=list(marks): self._verify_marks(ms))
+            if sv_on and hints:
+                self.root.after(MARK_CHECK_DELAY, lambda hs=list(hints): self._verify_hints(hs))
             self.refresh()  # 面板里「商店里能买」那一行跟着变
-        elif self.marks.shown() and now - self._marks_raised >= MARK_RAISE_EVERY:
+        elif (self.marks.shown() or self.badges.shown()) and now - self._marks_raised >= MARK_RAISE_EVERY:
             # 游戏窗口被激活时可能压到框上面：框显示着的时候每秒重新置顶一次
             self._marks_raised = now
             self.marks.keep_on_top()
+            self.badges.keep_on_top()
+
+    def _verify_hints(self, hints: list):
+        """角标摆出来以后截屏看一眼每个角标的上边框：颜色对得上，才说明角标真的显示在游戏上面了。结果变了才记日志。"""
+        if not overlay.IS_WIN or self.badges is None or not self.badges.shown():
+            return
+        placed = list(self.badges.placed)
+        seen = 0
+        for X, Y, bw, bh, style in placed:
+            x, y = shopscan.hint_probe(X, Y, bw)
+            img = screencap.grab(x, y, 1, 1)
+            px = img.pixel(x, y) if img else None
+            if px and max(abs(a - b) for a, b in zip(px, shopscan.HINT_RGB[style])) <= 40:
+                seen += 1
+        result = (len(placed), seen, tuple(p[:4] for p in placed[:1]))
+        if result != self._hints_checked:
+            self._hints_checked = result
+            first = placed[0] if placed else None
+            where = ""
+            if first and hints:
+                above = first[1] + first[3] <= hints[0].rect[1]
+                where = f"，第一个在 {first[0]},{first[1]} {first[2]}×{first[3]}（图标{'上方' if above else '下方'}）"
+            self.log(f"纪念品角标：摆出 {len(placed)} 个，截屏核对看得见 {seen} 个{where}" +
+                     ("" if seen == len(placed) else f"（{self.badges.describe()}）"))
 
     def _verify_marks(self, marks: list):
         """框摆出来以后截屏看一眼每个框的框线：颜色对得上，才说明框真的显示在游戏上面了。结果变了才记日志。"""
@@ -1127,6 +1259,8 @@ class Floater:
                     overlay.keep_topmost(self.tip_hwnd)
                 if self.marks is not None:
                     self.marks.keep_on_top()
+                if self.badges is not None:
+                    self.badges.keep_on_top()
         except Exception as e:  # noqa: BLE001 - 刷新出错不能让图标消失
             if not self._err_logged:
                 self._err_logged = True

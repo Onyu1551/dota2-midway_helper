@@ -14,7 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import advisor, diagnose, gsi, overlay, paths
+from . import advisor, config, diagnose, gsi, overlay, paths
 from .progress import Progress
 from .watchlist import Watchlist
 
@@ -184,11 +184,14 @@ class App:
         with self.cfg_lock:
             f = dict(self.cfg.get("floater") or {})
         return {"only_with_dota": bool(f.get("only_with_dota")), "click_through": bool(f.get("click_through")),
-                # 商店读屏画框默认打开；没有悬浮窗（--no-float）或不是 Windows 时不可用
-                "shop_marks": bool(f.get("shop_marks", True)), "shop_marks_available": self.shop_watch is not None}
+                # 商店读屏画框、纪念品选取率角标默认打开；没有悬浮窗（--no-float）或不是 Windows 时不可用
+                "shop_marks": config.floater_flag(f, "shop_marks"),
+                "souvenir_hints": config.floater_flag(f, "souvenir_hints"),
+                "shop_marks_available": self.shop_watch is not None}
 
     def set_settings(self, data: dict) -> dict:
-        changes = {k: bool(data[k]) for k in ("only_with_dota", "click_through", "shop_marks") if k in data}
+        changes = {k: bool(data[k]) for k in ("only_with_dota", "click_through", "shop_marks", "souvenir_hints")
+                   if k in data}
         if not changes:
             return {"ok": False, "error": "没有可改的设置"}
         self.update_config("floater", **changes)

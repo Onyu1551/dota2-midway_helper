@@ -1,4 +1,5 @@
-"""商店读屏：认出游戏商店里正在卖的物品，给关注的成品和它还缺的东西画框。
+"""商店读屏：认出游戏商店里正在卖的物品，给关注的成品和它还缺的东西画框；
+认出纪念品选项（事件 NPC 对话框、商店限时特惠），给选取率角标定位置和内容（文件末尾「纪念品选取率」一节）。
 
 只读屏幕上的像素（和截图一样），不读游戏内存，也不改游戏文件；只用标准库。
 这个文件只有识别逻辑，可以拿图片直接测试；截屏在 screencap.py，后台线程在 shopwatch.py，画框在 floater.py。
@@ -805,3 +806,349 @@ def parts_lookup(cat):
                     out.append(p)
         return out
     return parts_of
+
+
+# ---------------------------------------------------------------- 纪念品选取率（读屏认纪念品选项）
+# 布局取自游戏样式表（1080 高度下的像素），游戏文件 panorama/styles/custom_game/：
+#   dota_hud_dark_carnival_game_mode_event_npc_dialog.vcss_c（事件 NPC 对话框，门奖「选择你的免费纪念品！」等）
+#     .EventDialogPanel 上下居中、y: -20px；#EventNPCPortraitPanel 高 430px，门奖 / 纪念品商人（crumpy_souvenir）500px；
+#     .OptionsRow 上下内边距 24px；.EventOptionButton 外边距 8px，宽 240px，门奖 / 纪念品商人 300px；
+#     .EventOptionImages 上外边距 20px；#EventOptionSouvenir 80×80（上下外边距 -4px），底下垫 souvenir_background
+#     （深色金属圆盘，占 80%）；.SouvenirImage 宽高 100%、外边距 10px（= 60px）、圆角 50%、3px 黑边。
+#     对话框上下两条边框一样高，所以选项那一块正好以 540 - 20 = 520 为中心：图标中心 y = 520 - 高/2 + 24 + 8 + 20 - 4 + 40。
+#   dota_hud_dark_carnival_game_mode_shop.vcss_c（商店）：纪念品只会作为右边的限时特惠出现，
+#     #OfferItemImageContainer.IsSouvenir 56×56，.OfferItemImage 外边距 8px（= 40px）、圆角 50%、2px 黑边，
+#     和普通限时特惠图标（高 46px 的长方形）一样靠左对齐。
+# 纪念品图标在游戏文件里是 128×128 的方图，画成圆形、压在金属圆盘上：只比图标中心 2/3 的方块（圆的内接方形以内），
+# 黑边、圆盘和卡片底纹都不进来比对。
+SV_BOX = 80.0  # 对话框里一个纪念品图标（含底板）的宽高
+SV_ART = 54.0  # 圆形图案的直径：60 - 2×3 黑边
+SV_LAYOUTS = ((358.0, 316.0), (393.0, 256.0))  # (图标中心 y, 相邻选项的间距)：门奖 / 纪念品商人；其他 NPC
+SV_LIM_BOX, SV_LIM_ART = 56.0, 36.0  # 商店限时特惠里的纪念品：容器、圆形图案（40 - 2×2）
+SV_INNER = 2 / 3  # 比对图标中心这么大的方块（相对圆形图案直径）
+SV_PLATE = (52, 48, 44)  # 金属圆盘的平均颜色：图标有透明的地方按压在它上面算
+SV_SOLO = 0.88  # 只认出一个纪念品时（没有第二个来核对间距）要求的分数
+SV_MAX_RUN = 2.2  # 活动区段比一个图标宽这么多倍就不是图标（比如 NPC 的 3D 模型）
+
+
+def souvenir_crop(w: int, h: int, rgba: bytes, frac: float = SV_INNER, bg=SV_PLATE) -> tuple[int, int, bytes]:
+    """纪念品图标（RGBA）中心的方块：先按「铺满、保持比例」取中间的正方形，再取中间 frac 那么大；
+    半透明的地方压在金属圆盘的颜色上。返回不透明的 (边长, 边长, RGBA)。"""
+    side = min(w, h)
+    cut = max(GW, int(round(side * frac)))
+    x0, y0 = (w - cut) // 2, (h - cut) // 2
+    br, bgc, bb = bg
+    out = bytearray(cut * cut * 4)
+    p = 0
+    for y in range(y0, y0 + cut):
+        o = (y * w + x0) * 4
+        for _ in range(cut):
+            a = rgba[o + 3]
+            if a == 255:
+                out[p:p + 3] = rgba[o:o + 3]
+            else:
+                k = a / 255
+                out[p] = int(rgba[o] * k + br * (1 - k) + 0.5)
+                out[p + 1] = int(rgba[o + 1] * k + bgc * (1 - k) + 0.5)
+                out[p + 2] = int(rgba[o + 2] * k + bb * (1 - k) + 0.5)
+            out[p + 3] = 255
+            o += 4
+            p += 4
+    return cut, cut, bytes(out)
+
+
+@dataclass
+class SouvenirHit:
+    name: str
+    score: float
+    rect: tuple  # 比对的中心方块（游戏窗口坐标）
+    box: tuple  # 整个纪念品图标（含底板），角标摆在它外面
+    where: str = "dialog"  # dialog：事件 NPC 对话框；shop：商店限时特惠
+
+
+def _sv_box(rect: tuple, art_ratio: float) -> tuple:
+    """中心方块 → 整个图标的方框（art_ratio = 图标宽 / 圆形图案直径）。"""
+    x, y, w, h = rect
+    cx, cy = x + w / 2, y + h / 2
+    side = w / SV_INNER * art_ratio
+    return (cx - side / 2, cy - side / 2, side, side)
+
+
+class SouvenirScanner:
+    """在游戏画面里找纪念品选项（事件 NPC 对话框）和商店限时特惠里的纪念品。
+    templates 是纪念品图标中心方块的签名（见 souvenir_crop）；names 只给本英雄的纪念品池，通常二三十个。
+    记住上次找到的位置：界面开着时只核对这些位置，对不上了再搜（全宽搜索最多每 FULL_EVERY 秒一次）。"""
+
+    def __init__(self, templates: Templates):
+        self.t = templates
+        self._m = Scanner(templates)  # 借用它的比对和微调
+        self.size: tuple | None = None
+        self.found: list[SouvenirHit] = []
+        self._last_full = -1e9
+        self._lim_key = None
+        self._lim_found: list[SouvenirHit] = []
+        self._last_lim = -1e9
+
+    def reset(self) -> None:
+        self.found, self._lim_found, self._lim_key = [], [], None
+
+    def _resize(self, W: int, H: int) -> None:
+        if self.size != (W, H):  # 换了分辨率、改了窗口大小：记住的位置作废，马上重新搜
+            self.size = (W, H)
+            self.reset()
+            self._last_full = self._last_lim = -1e9
+
+    def _classify(self, img: Image, rect: tuple, names, s: float) -> Hit | None:
+        v, who = self._m._best(img.sig(*rect), names)
+        if who is None or v < NEAR:
+            return None
+        hit = self._m._refine(img, rect, who, max(1.0, s))
+        return hit if hit.score >= MATCH else None
+
+    def _recheck(self, grab, found: list, names, s: float) -> list[SouvenirHit]:
+        """核对记住的位置。认出至少一个就算界面还开着：没认出的（比如被鼠标悬停弹出的说明挡住）先留着。"""
+        e = EDGE * s
+        x0 = min(h.box[0] for h in found) - e
+        y0 = min(h.box[1] for h in found) - e
+        x1 = max(h.box[0] + h.box[2] for h in found) + e
+        y1 = max(h.box[1] + h.box[3] for h in found) + e
+        img = grab(int(x0), int(y0), int(x1 - x0) + 1, int(y1 - y0) + 1)
+        if img is None:
+            return []
+        out, seen = [], 0
+        for h in found:
+            hit = self._classify(img, h.rect, names, s)
+            if hit:
+                seen += 1
+                ratio = h.box[2] / (h.rect[2] / SV_INNER)
+                out.append(SouvenirHit(hit.name, hit.score, hit.rect, _sv_box(hit.rect, ratio), h.where))
+            else:
+                out.append(h)
+        return out if seen else []
+
+    # ---- 事件 NPC 对话框 ----
+    def scan_dialog(self, grab, W: int, H: int, names, now: float) -> list[SouvenirHit]:
+        self._resize(W, H)
+        names = [n for n in names if self.t.get(n) is not None]
+        if not names:
+            return []
+        if self.found:
+            s = self.found[0].box[2] / SV_BOX
+            got = self._recheck(grab, self.found, names, s)
+            if got:
+                self.found = got
+                return got
+            self.found = []
+        if now - self._last_full < FULL_EVERY:
+            return []
+        self._last_full = now
+        for s in ui_scales(W, H):
+            got = self._dialog_search(grab, W, s, names)
+            if got:
+                self.found = got
+                return got
+        return []
+
+    def _dialog_search(self, grab, W: int, s: float, names) -> list[SouvenirHit]:
+        D, box = SV_ART * s, SV_BOX * s
+        q = D * SV_INNER
+        ys_all = [c for c, _ in SV_LAYOUTS]
+        y0 = (min(ys_all) - SV_BOX / 2 - 2 * EDGE) * s
+        y1 = (max(ys_all) + SV_BOX / 2 + 2 * EDGE) * s
+        img = grab(0, int(y0), W, int(y1 - y0) + 1)
+        if img is None:
+            return []
+        for cy0, pitch in SV_LAYOUTS:
+            cy = cy0 * s
+            # 活动度：在圆形图案中间那几行逐列看纵向的亮度变化，找出可能是图标的区段（同商店的全宽搜索）
+            n = 8
+            ys = [int(cy + D * (-0.3 + 0.6 * k / (n - 1))) for k in range(n)]
+            rows = img.lum_rows(ys, img.ox, img.ox + img.w)
+            act = [0] * len(rows[0])
+            for a, b in zip(rows, rows[1:]):
+                act = list(map(operator.add, act, map(abs, map(operator.sub, a, b))))
+            srt = sorted(act)
+            p90 = srt[int(len(srt) * 0.9)] if srt else 0
+            thr = max(ACT_FLOOR * (n - 1), min(ACT_MIN * (n - 1), 0.25 * p90))
+            hits: list[SouvenirHit] = []
+            for a, b in _runs(act, thr, 0.5 * D, max(2, int(3 * s))):
+                if b - a > SV_MAX_RUN * box:
+                    continue
+                mx = (a + b) / 2 + img.ox
+                best = None
+                for dx in (0.0, -0.12 * D, 0.12 * D):
+                    for dy in (0.0, -0.12 * D, 0.12 * D):
+                        rect = (mx + dx - q / 2, cy + dy - q / 2, q, q)
+                        v, who = self._m._best(img.sig(*rect), names)
+                        if who and v >= NEAR and (best is None or v > best[0]):
+                            best = (v, who, rect)
+                if best:
+                    hit = self._m._refine(img, best[2], best[1], max(1.0, s))
+                    if hit.score >= MATCH:
+                        hits.append(SouvenirHit(hit.name, hit.score, hit.rect, _sv_box(hit.rect, SV_BOX / SV_ART)))
+            got = _sv_group(hits, pitch * s, D)
+            if got:
+                return got
+        return []
+
+    # ---- 商店限时特惠 ----
+    def scan_limited(self, grab, s: float, offers: list, names, now: float) -> list[SouvenirHit]:
+        """商店开着时（offers 是 Scanner 认出的商品），在右边限时特惠那一列找纪念品。"""
+        finals = [o for o in offers if getattr(o, "kind", "offer") == "offer"]
+        names = [n for n in names if self.t.get(n) is not None]
+        if not finals or not names:
+            return []
+        cx = max(o.rect[0] + o.rect[2] / 2 for o in finals) + LIM_DX * s
+        ccx = cx - ROW_W * s / 2 + SV_LIM_BOX * s / 2  # 纪念品容器和普通限时特惠图标一样靠左对齐
+        key = (int(ccx // max(8.0, 8 * s)), round(s, 3))
+        if key != self._lim_key:
+            self._lim_key, self._lim_found, self._last_lim = key, [], -1e9
+        if self._lim_found:
+            got = self._recheck(grab, self._lim_found, names, s)
+            if got:
+                self._lim_found = got
+                return got
+            self._lim_found = []
+        if now - self._last_lim < 2 * FULL_EVERY:  # 没有纪念品时（最常见）也别每次都把整列搜一遍
+            return []
+        self._last_lim = now
+        D = SV_LIM_ART * s
+        q = D * SV_INNER
+        box = SV_LIM_BOX * s
+        top, bottom = (LIM_TOP - 12) * s, LIM_BOTTOM * s
+        img = grab(int(ccx - box), int(top), int(2 * box) + 1, int(bottom - top + box) + 1)
+        if img is None:
+            return []
+        peaks = []
+        y, step = top, max(1.0, q / 3)
+        while y <= bottom:
+            v, who = self._m._best(img.sig(ccx - q / 2, y, q, q), names)
+            if who and v >= NEAR:
+                peaks.append((v, y, who))
+            y += step
+        peaks.sort(reverse=True)
+        out: list[SouvenirHit] = []
+        tried: list[float] = []
+        for v, py, who in peaks:
+            if any(abs(py - t) < 0.8 * q for t in tried):
+                continue
+            tried.append(py)
+            hit = self._m._refine(img, (ccx - q / 2, py, q, q), who, max(1.0, s))
+            if hit.score >= SV_SOLO and not any(abs(hit.rect[1] - h.rect[1]) < 0.8 * q for h in out):
+                out.append(SouvenirHit(hit.name, hit.score, hit.rect, _sv_box(hit.rect, SV_LIM_BOX / SV_LIM_ART),
+                                       "shop"))
+        out.sort(key=lambda h: h.rect[1])
+        self._lim_found = out
+        return out
+
+
+def _sv_group(hits: list[SouvenirHit], pitch: float, D: float) -> list[SouvenirHit]:
+    """对话框里的选项横着等距排开、一样高：只保留间距是选项间距整数倍、上下对齐的那一组（至少两个）。
+    只有一个时要分数够高（SV_SOLO），免得把游戏画面里别处碰巧像的东西当成纪念品。"""
+    uniq: list[SouvenirHit] = []
+    for h in sorted(hits, key=lambda h: -h.score):
+        if not any(abs(h.rect[0] - u.rect[0]) < 0.6 * D for u in uniq):
+            uniq.append(h)
+    best: list[SouvenirHit] = []
+    for a in uniq:
+        group = []
+        for o in uniq:
+            k = (o.rect[0] - a.rect[0]) / pitch
+            if abs(k - round(k)) < 0.06 and abs(o.rect[1] - a.rect[1]) < 0.25 * D:
+                group.append(o)
+        if len(group) > len(best) or (len(group) == len(best) and
+                                      sum(o.score for o in group) > sum(o.score for o in best)):
+            best = group
+    if len(best) >= 2:
+        return sorted(best, key=lambda h: h.rect[0])
+    solo = [h for h in uniq if h.score >= SV_SOLO]
+    return [max(solo, key=lambda h: h.score)] if solo else []
+
+
+# ---- 角标：显示什么、摆在哪 ----
+HINT_RGB = {"top": (0xf2, 0xc9, 0x4c), "normal": (0x7f, 0x88, 0x9c), "zero": (0x4a, 0x50, 0x5e),
+            "none": (0x4a, 0x50, 0x5e)}  # 角标边框颜色
+HINT_FG = {"top": "#f2c94c", "normal": "#e6e8ee", "zero": "#80869a", "none": "#80869a"}
+HINT_BG = {"top": "#231b08", "normal": "#14161d", "zero": "#14161d", "none": "#14161d"}
+
+
+@dataclass
+class Hint:
+    rect: tuple  # 纪念品图标（含底板）的屏幕坐标 (x, y, w, h)
+    name: str
+    cn: str
+    pct: float | None  # 难度 5+ 胜利构筑里的选取率（%）；没有数据时 None
+    top: bool = False  # 这一屏选取率最高（> 0）
+    approx: bool = False  # 用的是全英雄数据，或者该英雄样本少
+    where: str = "dialog"
+
+
+def pct_text(p: float | None) -> str:
+    if p is None:
+        return "无数据"
+    if 0 < p < 1:
+        return "<1%"
+    return f"{round(p):d}%"
+
+
+def hint_text(h: Hint, star: bool = True) -> str:
+    """角标上的字：★ 难5+ 64% / 难5+ 33% / 难5+ ~12%（全英雄数据或样本少）/ 难5+ 无数据。"""
+    num = pct_text(h.pct)
+    if h.approx and h.pct is not None:
+        num = "~" + num
+    return ("★ " if star and h.top else "") + "难5+ " + num
+
+
+def hint_style(h: Hint) -> str:
+    if h.pct is None:
+        return "none"
+    if h.top:
+        return "top"
+    return "zero" if h.pct <= 0 else "normal"
+
+
+def plan_hints(found: list[SouvenirHit], pick_of, name_of=None, offset=(0, 0)) -> list[Hint]:
+    """认出的纪念品 → 角标。pick_of(物品名) → metastats 的 souvenir 查询结果（n5_pct、scope、low_sample）；
+    offset 是游戏客户区左上角的屏幕坐标。这一屏里选取率最高（且 > 0）的标 ★，并列最高的都标。"""
+    out = []
+    for h in found:
+        p = pick_of(h.name) or {}
+        pct = p.get("n5_pct")
+        pct = float(pct) if isinstance(pct, (int, float)) else None
+        approx = p.get("scope") == "global" or bool(p.get("low_sample"))
+        x, y, w, hh = h.box
+        out.append(Hint((x + offset[0], y + offset[1], w, hh), h.name, name_of(h.name) if name_of else h.name,
+                        pct, False, approx, h.where))
+    for where in {h.where for h in out}:
+        group = [h for h in out if h.where == where and h.pct is not None]
+        top = max((h.pct for h in group), default=0.0)
+        if top > 0:
+            for h in group:
+                h.top = h.pct >= top - 0.05
+    return out
+
+
+def hint_font_px(box_h: float) -> int:
+    """角标字号（像素）跟着图标大小走：1080p 对话框里 16px，4K 32px，720p 窗口化 11px（不再小，免得糊）。"""
+    return max(11, int(round(box_h * 0.2)))
+
+
+def hint_geometry(box: tuple, bw: int, bh: int, clip: tuple | None = None) -> tuple[int, int, bool]:
+    """角标窗口 (X, Y, 在上面?)：摆在图标正上方外侧，留出缝隙，绝不盖住图标（也不会被下一帧截进比对的区域）；
+    上面超出游戏画面顶边时退到图标下方。clip 是游戏客户区 (x, y, 宽, 高)，横向也收在里面。"""
+    x, y, w, h = box
+    gap = max(3, int(round(h * 0.06)))
+    X = int(round(x + w / 2 - bw / 2))
+    Y = int(math.floor(y)) - gap - bh
+    above = True
+    if clip:
+        cx, cy, cw, ch = clip
+        X = max(cx, min(X, cx + cw - bw))
+        if Y < cy:
+            Y, above = int(math.ceil(y + h)) + gap, False
+    return X, Y, above
+
+
+def hint_probe(X: int, Y: int, bw: int) -> tuple[int, int]:
+    """角标上边框正中间的一个点（屏幕坐标），用来截屏自检角标有没有显示出来。"""
+    return X + bw // 2, Y

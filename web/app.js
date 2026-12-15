@@ -369,7 +369,7 @@ function renderSouv(adv) {
     const txt = (st.abilities || []).map(a => richText(a.text)).join('<br>');
     return `<div class="entry"><div class="title"><span class="name">${itemName(s.name, s.cn)}</span>${pickBadge(s.pick)}</div>${txt ? `<div class="sub souv">${txt}</div>` : ''}</div>`;
   };
-  let html = '<div class="sub dim">纪念品是到时候三选一，游戏不会把选项发给助手，这里列出本英雄能出现的全部纪念品方便对照。</div>';
+  let html = '<div class="sub dim">纪念品是到时候三选一，游戏不会把选项发给助手，这里列出本英雄能出现的全部纪念品方便对照。打开「悬浮窗设置」里的「选纪念品时在游戏内显示难 5+ 选取率」后，游戏里选纪念品时助手读屏认出选项，直接在每个选项上方标出选取率。</div>';
   html += `<div class="sub">主池（${S.main.length}）</div>` + S.main.map(one).join('');
   if (S.flex && S.flex.length) html += `<details><summary>补充池（${S.flex.length}）</summary>${S.flex.map(one).join('')}</details>`;
   return html;
@@ -384,7 +384,9 @@ function renderSettings(adv) {
       面板鼠标穿透（点击和悬停都落到游戏上；点圆标或按快捷键恢复）</label>`;
   if (s.shop_marks_available) {
     html += `<label class="opt"><input type="checkbox" data-setting="shop_marks"${s.shop_marks ? ' checked' : ''}>
-      在游戏商店里画框：金框是关注的物品，青框是它们还缺的配件和中间件（读屏幕画面认图标，不读游戏内存）</label>`;
+      在游戏商店里画框：金框是关注的物品，青框是它们还缺的配件和中间件（读屏幕画面认图标，不读游戏内存）</label>
+    <label class="opt"><input type="checkbox" data-setting="souvenir_hints"${s.souvenir_hints ? ' checked' : ''}>
+      选纪念品时在游戏内显示难 5+ 选取率：在每个候选纪念品上方标出难度 5+ 胜利构筑里的选取率，最高的标 ★（不用关注装备）</label>`;
   }
   html += keys.length
     ? `<div class="sub">快捷键（游戏里也能用，可以在 data/config.json 的 hotkeys 里改）</div>${keys.map(k =>

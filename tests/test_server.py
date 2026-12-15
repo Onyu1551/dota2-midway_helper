@@ -320,9 +320,10 @@ class WatchSettingsServerTest(unittest.TestCase):
 
     def test_settings_endpoint(self):
         _, body = post(self.base + "/api/settings", {"only_with_dota": True})
-        # 商店画框默认打开；测试里没有读屏线程，所以标为不可用（详情页不显示这个开关）
+        # 商店画框、纪念品选取率角标默认打开；测试里没有读屏线程，所以标为不可用（详情页不显示这两个开关）
         self.assertEqual(body["settings"], {"only_with_dota": True, "click_through": False,
-                                            "shop_marks": True, "shop_marks_available": False})
+                                            "shop_marks": True, "souvenir_hints": True,
+                                            "shop_marks_available": False})
         self.assertEqual(self.cfg["floater"], {"x": 1, "only_with_dota": True})  # 其他字段保留
         self.assertTrue(self.saved[-1]["floater"]["only_with_dota"])
         self.assertTrue(self.advice()["settings"]["only_with_dota"])
@@ -330,7 +331,12 @@ class WatchSettingsServerTest(unittest.TestCase):
         _, body = post(self.base + "/api/settings", {"shop_marks": False})
         self.assertFalse(body["settings"]["shop_marks"])
         self.assertFalse(self.cfg["floater"]["shop_marks"])
-        post(self.base + "/api/settings", {"only_with_dota": False, "shop_marks": True})
+        _, body = post(self.base + "/api/settings", {"souvenir_hints": False})
+        self.assertFalse(body["settings"]["souvenir_hints"])
+        self.assertTrue(body["settings"]["only_with_dota"])
+        self.assertFalse(self.cfg["floater"]["souvenir_hints"])
+        self.assertFalse(self.advice()["settings"]["souvenir_hints"])
+        post(self.base + "/api/settings", {"only_with_dota": False, "shop_marks": True, "souvenir_hints": True})
 
     def test_ready_antique_and_achievement_flag(self):
         with open(FIXTURE, encoding="utf-8") as f:

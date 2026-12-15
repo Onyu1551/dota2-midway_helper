@@ -1,7 +1,10 @@
-"""后台读商店：Dota 2 在前台、有关注的物品时，每隔半秒到一秒截一次商店那块画面，认出商品，算出要画的框。
+"""后台读屏：Dota 2 在前台时，每隔半秒到一秒截一次游戏画面的几块，
+  - 有关注的物品时认出商店里的商品，算出要画的框；
+  - 打开了「选纪念品时显示选取率」（默认开）且知道英雄时，认出纪念品选项（事件 NPC 对话框、商店限时特惠），
+    算出要摆的选取率角标。没关注任何装备也照常工作。
 
-只截屏、不读游戏内存。框由悬浮窗（Tk 线程）去画，这里只给出结果：snapshot() 返回屏幕坐标的框。
-游戏窗口的客户区每次重新取：窗口化时拖动窗口、改大小都会马上跟着变（rect 记着这些框是按哪个客户区算的）。
+只截屏、不读游戏内存。框和角标由悬浮窗（Tk 线程）去画，这里只给出结果：snapshot() / hint_snapshot() 返回屏幕坐标。
+游戏窗口的客户区每次重新取：窗口化时拖动窗口、改大小都会马上跟着变（rect 记着这些结果是按哪个客户区算的）。
 """
 from __future__ import annotations
 
@@ -11,9 +14,9 @@ from dataclasses import replace
 
 from . import overlay, screencap, shopscan
 
-INTERVAL_OPEN = 0.5  # 认出商店以后的截屏间隔（秒）
-INTERVAL_IDLE = 1.0  # 没认出商店时（全宽搜索另有 shopscan.FULL_EVERY 限制）
-HOLD = 1.2  # 短暂认不出（比如鼠标悬停弹出的说明挡住了图标）时，框保留这么久
+INTERVAL_OPEN = 0.5  # 认出商店或纪念品选项以后的截屏间隔（秒）
+INTERVAL_IDLE = 1.0  # 什么都没认出时（全宽搜索另有 shopscan.FULL_EVERY 限制）
+HOLD = 1.2  # 短暂认不出（比如鼠标悬停弹出的说明挡住了图标）时，框和角标保留这么久
 
 
 class ShopWatcher:
@@ -23,27 +26,34 @@ class ShopWatcher:
         self.log = log
         self.templates = shopscan.Templates(self._load_icon)
         self.scanner = shopscan.Scanner(self.templates)
+        self.sv_templates = shopscan.Templates(self._load_souvenir)
+        self.sv_scanner = shopscan.SouvenirScanner(self.sv_templates)
         self.parts_of = shopscan.parts_lookup(cat)
         # 测试时可以换掉：找前台的 Dota 窗口、按窗口取截图函数
         self._foreground = foreground or self._dota_window
         self._grab_window = grab_window or screencap.window_grabber
         self._clock = clock
-        self.enabled = True
+        self.enabled = True  # 商店画框
+        self.souvenir_enabled = True  # 纪念品选取率角标
         self._lock = threading.Lock()
-        self._want: tuple | None = None  # (needs, 成品候选, 限时特惠候选)
+        self._want: tuple | None = None  # (needs, 成品候选, 限时特惠候选, 关注的和缺的)
         self._want_key = None
+        self._sv: dict | None = None  # 本英雄的纪念品候选和选取率
         self.marks: list[shopscan.Mark] = []  # 屏幕坐标
-        self.rect: tuple | None = None  # 这些框是按哪个游戏客户区 (x, y, 宽, 高) 算的
+        self.hints: list[shopscan.Hint] = []  # 屏幕坐标
+        self.rect: tuple | None = None  # 这些框和角标是按哪个游戏客户区 (x, y, 宽, 高) 算的
         self.version = 0
         self._last_seen = 0.0
+        self._last_sv_seen = 0.0
         self._last_offers: tuple | None = None
+        self._last_sv_key: tuple | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._err_logged = False
 
     # ---- 线程外调用 ----
     def update(self, adv: dict) -> None:
-        """悬浮窗每次刷新建议时调用：记下关注的物品、它们缺的东西，以及商店里可能出现的物品。"""
+        """悬浮窗每次刷新建议时调用：记下关注的物品、它们缺的东西、商店里可能出现的物品，以及本英雄的纪念品池。"""
         hero = (adv.get("hero") or {}).get("id") or (adv.get("hero") or {}).get("npc")
         watch = tuple(e["name"] for e in adv.get("watch") or [])
         needs = shopscan.needs_from_advice(adv, expand=self.parts_of)
@@ -53,18 +63,37 @@ class ShopWatcher:
         names = shopscan.candidate_names(self.cat, adv) if hero else []
         limited = [x["name"] for x in (adv.get("limited") or {}).get("items") or []]
         prefer = frozenset(needs["watch"]) | frozenset(needs["part"])
+        sv = self._souvenir_pool(adv) if hero else None
         with self._lock:
             self._want_key = key
             self._want = (needs, names, limited, prefer)
+            self._sv = sv
+
+    def _souvenir_pool(self, adv: dict) -> dict:
+        """纪念品候选：本英雄的主池 + 补充池（通常二三十个，快、不容易认错）；没有这个英雄的池时用全部纪念品。"""
+        npc = (adv.get("hero") or {}).get("npc")
+        ps = adv.get("pool_souvenirs") or {}
+        entries = (ps.get("main") or []) + (ps.get("flex") or [])
+        items = self.cat.items
+        names = list(dict.fromkeys(e["name"] for e in entries if (items.get(e["name"]) or {}).get("icon")))
+        picks = {e["name"]: e.get("pick") for e in entries}
+        fallback = not names
+        if fallback:
+            names = sorted(n for n, it in items.items() if it.get("kind") == "souvenir" and it.get("icon"))
+        return {"npc": npc, "names": names, "picks": picks, "fallback": fallback}
 
     def snapshot(self) -> tuple[int, list]:
         with self._lock:
             return self.version, list(self.marks)
 
-    def stale(self, rect: tuple | None) -> bool:
-        """有框、但游戏客户区已经不是算框时的那个了（窗口被拖动、改了大小、最小化）：框要先撤掉，等下一次读屏。"""
+    def hint_snapshot(self) -> tuple[int, list]:
         with self._lock:
-            return bool(self.marks) and tuple(rect or ()) != tuple(self.rect or ())
+            return self.version, list(self.hints)
+
+    def stale(self, rect: tuple | None) -> bool:
+        """有框或角标、但游戏客户区已经不是算它们时的那个了（窗口被拖动、改了大小、最小化）：先撤掉，等下一次读屏。"""
+        with self._lock:
+            return bool(self.marks or self.hints) and tuple(rect or ()) != tuple(self.rect or ())
 
     def start(self) -> None:
         if self._thread is None:
@@ -79,16 +108,21 @@ class ShopWatcher:
         png = self.icons.png(name) if self.icons else None
         return shopscan.png_rgba(png) if png else None
 
+    def _load_souvenir(self, name: str):
+        icon = self._load_icon(name)
+        return shopscan.souvenir_crop(*icon) if icon else None
+
     @staticmethod
     def _dota_window():
         hwnd = overlay.foreground_dota()
         return screencap.client_rect(hwnd) if hwnd else None
 
-    def _publish(self, marks: list, rect: tuple | None = None) -> None:
+    def _publish(self, marks: list, rect: tuple | None = None, hints: list | None = None) -> None:
+        hints = list(hints or [])
         with self._lock:
-            rect = tuple(rect) if marks and rect else None
-            if marks != self.marks or rect != self.rect:
-                self.marks, self.rect = marks, rect
+            rect = tuple(rect) if (marks or hints) and rect else None
+            if marks != self.marks or hints != self.hints or rect != self.rect:
+                self.marks, self.hints, self.rect = marks, hints, rect
                 self.version += 1
 
     def _run(self) -> None:
@@ -104,38 +138,91 @@ class ShopWatcher:
             self._stop.wait(delay)
 
     def step(self) -> float:
-        """截一次屏、认一次商店，返回下次之前要等多久。"""
+        """截一次屏、认一次商店和纪念品选项，返回下次之前要等多久。"""
         with self._lock:
-            want = self._want
-        if not self.enabled or not want or not want[3] or not want[1]:  # 没有关注的东西，或者不知道英雄
+            want, sv = self._want, self._sv
+        shop_on = bool(self.enabled and want and want[3] and want[1])  # 有关注的东西、知道英雄
+        sv_on = bool(self.souvenir_enabled and sv and sv["names"])  # 知道英雄就行，不用关注装备
+        if not (shop_on or sv_on):
             self._publish([])
+            self._sv_closed()
             return INTERVAL_IDLE
         rect = self._foreground()
         if not screencap.usable(rect):  # 不在前台、最小化，或者窗口化时被拖得太小
             self._publish([])
+            self._sv_closed()
             return INTERVAL_IDLE
         rect = tuple(rect)
         if self.rect and rect != self.rect:
-            self._publish([])  # 窗口挪了或改了大小：旧框先撤掉，不留在原来的位置
-        needs, names, limited, prefer = want
+            self._publish([])  # 窗口挪了或改了大小：旧的先撤掉，不留在原来的位置
         now = self._clock()
+        grab = self._grab_window(rect)
+        W, H = rect[2], rect[3]
         t0 = time.perf_counter()
-        offers = self.scanner.scan(self._grab_window(rect), rect[2], rect[3], names, self.parts_of, now, limited,
-                                   prefer)
+        offers = []
+        if want and want[1]:  # 纪念品也可能是商店的限时特惠，所以只开了角标时也认商店
+            needs, names, limited, prefer = want
+            offers = self.scanner.scan(grab, W, H, names, self.parts_of, now, limited, prefer)
+        found = []
+        if sv_on:
+            if offers:  # 商店开着：对话框不可能同时开着，只看限时特惠那一列
+                s = self.scanner.scale or H / 1080.0
+                found = self.sv_scanner.scan_limited(grab, s, offers, sv["names"], now)
+            else:
+                found = self.sv_scanner.scan_dialog(grab, W, H, sv["names"], now)
         cost = time.perf_counter() - t0
-        if not offers:
-            if now - self._last_seen > HOLD:
-                self._publish([])
-                self._last_offers = None
-            return INTERVAL_IDLE
-        self._last_seen = now
-        skipped: list = []
-        planned = shopscan.plan_marks(offers, needs, self.cat.cn, skipped)
-        self._note(offers, planned, skipped, needs, rect, cost)
         x0, y0 = rect[0], rect[1]
-        marks = [replace(m, rect=(m.rect[0] + x0, m.rect[1] + y0, m.rect[2], m.rect[3])) for m in planned]
-        self._publish(marks, rect)
-        return INTERVAL_OPEN
+
+        if offers:
+            self._last_seen = now
+            if shop_on:
+                skipped: list = []
+                planned = shopscan.plan_marks(offers, want[0], self.cat.cn, skipped)
+                self._note(offers, planned, skipped, want[0], rect, cost)
+                marks = [replace(m, rect=(m.rect[0] + x0, m.rect[1] + y0, m.rect[2], m.rect[3])) for m in planned]
+            else:
+                marks = []
+        else:
+            marks = self.marks if shop_on and now - self._last_seen <= HOLD else []
+            if not marks:
+                self._last_offers = None
+
+        if found:
+            self._last_sv_seen = now
+            hints = shopscan.plan_hints(found, lambda n: self._pick(sv, n), self.cat.cn, (x0, y0))
+            self._note_sv(hints, sv, rect, cost)
+        else:
+            hints = self.hints if sv_on and now - self._last_sv_seen <= HOLD else []
+            if not hints:
+                self._sv_closed()
+        self._publish(marks, rect, hints)
+        return INTERVAL_OPEN if (offers or found) else INTERVAL_IDLE
+
+    def _pick(self, sv: dict, name: str) -> dict | None:
+        p = sv["picks"].get(name)
+        if p is None and getattr(self.cat, "meta", None):
+            p = self.cat.meta.souvenir(sv["npc"], name)
+        return p
+
+    def _sv_closed(self) -> None:
+        if self._last_sv_key is not None:
+            self._last_sv_key = None
+            self.log("纪念品选择：界面关了，角标撤下")
+
+    def _note_sv(self, hints: list, sv: dict, rect: tuple, cost: float) -> None:
+        """认出的纪念品选项变了时记一行：哪些、各自的选取率、在哪、画面多大、用时多少。"""
+        key = tuple((h.where, h.name, round(h.rect[0]), round(h.rect[1])) for h in hints)
+        names = tuple((h.where, h.name) for h in hints)
+        if self._last_sv_key is not None and names == tuple(k[:2] for k in self._last_sv_key):
+            self._last_sv_key = key  # 只是位置抖了一下（鼠标悬停放大）：不重复记
+            return
+        self._last_sv_key = key
+        where = "商店限时特惠里的纪念品" if hints and hints[0].where == "shop" else "纪念品选择"
+        detail = "、".join(f"{h.cn} {shopscan.hint_text(h, star=False)}" for h in hints)
+        pool = "全部纪念品（没有这个英雄的纪念品池）" if sv.get("fallback") else f"本英雄 {len(sv['names'])} 个纪念品"
+        self.log(f"{where}：认出 {len(hints)} 个（{detail}）")
+        self.log(f"  候选 {pool}；画面 {rect[2]}×{rect[3]}，图标 {round(hints[0].rect[2])} 像素，"
+                 f"用时 {cost * 1000:.0f} 毫秒")
 
     def _note(self, offers: list, marks: list, skipped: list, needs: dict, rect: tuple, cost: float) -> None:
         """认出的商品、配件行、要画的框或者因为变暗没画的框变了时记日志，方便排查。"""

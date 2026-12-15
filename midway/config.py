@@ -7,6 +7,13 @@ import os
 from . import gsi, paths
 
 DEFAULT_PORT = 3010
+# 悬浮窗设置（cfg["floater"]）里默认打开的开关：商店画框、选纪念品时在游戏里显示难度 5+ 选取率角标
+FLOATER_DEFAULTS = {"shop_marks": True, "souvenir_hints": True}
+
+
+def floater_flag(section: dict | None, key: str) -> bool:
+    """悬浮窗设置里的一个开关；没设置过时用 FLOATER_DEFAULTS 里的默认值（其他开关默认关）。"""
+    return bool((section or {}).get(key, FLOATER_DEFAULTS.get(key, False)))
 
 
 def load() -> dict:

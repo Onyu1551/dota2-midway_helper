@@ -85,6 +85,8 @@ class WindowProcessTest(unittest.TestCase):
         if not hwnd:
             self.skipTest("没有可用的窗口")
         name = overlay.window_process(hwnd)
+        if name == "dota2.exe" and not ctypes.windll.kernel32.GetConsoleWindow():
+            self.skipTest("没有命令行窗口，前台正好是 Dota 2")
         self.assertTrue(name.endswith(".exe"), name)
         self.assertNotEqual(name, "dota2.exe")
         self.assertEqual(overlay.window_process(None), "")
