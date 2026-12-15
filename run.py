@@ -5,6 +5,7 @@
   python run.py --no-float      不用悬浮图标，改为打开网页小窗
   python run.py --check         只做自检（数据、GSI 配置、启动选项）
   python run.py --update-tujian 重新下载图鉴数据（英雄商店池 / 强化）
+  python run.py --update-stats  立即检查并热更新选取率参考数据（平时启动后在后台每 24 小时自动检查一次）
   python run.py --rebuild       强制重新从游戏文件提取物品数据
   python run.py --lan           允许同一局域网的手机/平板打开详情页
 
@@ -98,6 +99,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--minimize-console", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--rebuild", action="store_true", help="强制重新提取游戏物品数据")
     ap.add_argument("--update-tujian", action="store_true", help="重新下载图鉴数据")
+    ap.add_argument("--update-stats", action="store_true", help="立即检查并热更新选取率参考数据")
     ap.add_argument("--check", action="store_true", help="只做自检后退出")
     return ap.parse_args(argv)
 
@@ -124,15 +126,21 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
             tj = tujian.load(auto_fetch=False)
     else:
         tj = tujian.load(auto_fetch=True)
-    meta = metastats.load(log=print)  # 内置的选取率参考数据；读不到时不显示选取率，不影响其他功能
+    meta = metastats.load(log=print)  # 选取率参考：热更新缓存和内置版里较新的一份；读不到时不显示选取率，不影响其他功能
     cat = advisor.Catalog(data, tj, meta)
+    # 每天热更新选取率参考（GitHub data 分支，jsDelivr 优先）：后台线程里检查，断网不影响使用
+    stats_updater = metastats.Updater(current=lambda: cat.meta, apply=cat.set_meta, log=print)
+    if args.update_stats:
+        print("正在检查选取率参考数据更新…")
+        stats_updater.check(force=True)  # 结果（已热更新 / 已是最新 / 连不上）会记一行
     src = "游戏文件" if cat.pool_source == "game" else (f"图鉴 {tj.get('built')}" if tj else "无")
     print(f"物品 {len(data['items'])} 件；英雄商店池 {len(cat.heroes)} 名英雄（{src}）；" +
           (f"技能强化数值：图鉴 {tj.get('built')}" if tj else "无图鉴数据，强化建议不可用"))
-    info = meta.info()
+    info = cat.meta.info()
     if info:
         st, cm = info["steam"], info["community"]
-        print(f"选取率参考：全服 {st['matches']:,} 局 / {st['players']:,} 人次（{st['to']}），"
+        origin = "每日热更新" if info["origin"] == "cache" else "随程序内置"
+        print(f"选取率参考（{info['date']}，{origin}）：全服 {st['matches']:,} 局 / {st['players']:,} 人次（{st['to']}），"
               f"社区难度 {cm['min_difficulty']}+ 胜利构筑 {cm['builds']:,} 条")
 
     if dota:
@@ -188,6 +196,9 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
     app.diag_enabled = diagnose.IS_WIN and bool(dota)
     app.auto_fix_cfg = True
     app.icons = IconStore(dota, data["items"], data.get("game", {}).get("client_version", ""))
+    # 从这里起热更新要通过 App 换数据：建议缓存失效，并立即推给悬浮窗和详情页
+    stats_updater.apply = app.reload_meta
+    app.stats_updater = stats_updater
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     url = f"http://127.0.0.1:{cfg['port']}/"
     try:
@@ -196,6 +207,8 @@ def main(argv: list[str] | None = None, headless: bool = False, log_path: str | 
         return fail(f"端口 {cfg['port']} 无法使用（{e}）。可能助手已经在运行了。")
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
     threading.Thread(target=app.run_diagnosis, kwargs={"force": True}, daemon=True).start()
+    # 选取率参考热更新：满 24 小时才联网检查（刚用 --update-stats 成功检查过的不会重复），之后每小时看一次是否又满 24 小时
+    stats_updater.start(stop)
     print(f"详情页地址：{url}")
     if args.lan:
         ip = lan_ip()

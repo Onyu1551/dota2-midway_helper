@@ -1,0 +1,115 @@
+# 每天自动更新选取率参考数据，发布到独立的 data 分支（根目录 meta_stats.json + README.md），不改动 main 分支。
+# 助手启动后在后台从 jsDelivr / GitHub raw 拉取 data 分支的 meta_stats.json，有更新就热替换，不用重启。
+# 需要先在仓库 Settings → Secrets and variables → Actions 里添加 STEAM_API_KEY（https://steamcommunity.com/dev/apikey 申请）。
+name: 每日更新选取率参考
+
+on:
+  schedule:
+    - cron: '0 20 * * *'  # UTC 20:00 = 北京时间凌晨 04:00
+  workflow_dispatch:
+    inputs:
+      matches:
+        description: 'Steam 样本局数'
+        required: false
+        default: '5000'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-meta-stats
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - name: 检查 STEAM_API_KEY
+        env:
+          STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
+        run: |
+          if [ -z "$STEAM_API_KEY" ]; then
+            echo "::error title=缺少 STEAM_API_KEY::还没有配置 STEAM_API_KEY。请到仓库 Settings → Secrets and variables → Actions → New repository secret 添加名为 STEAM_API_KEY 的 Secret（在 https://steamcommunity.com/dev/apikey 申请），然后重新运行这个工作流。"
+            exit 1
+          fi
+
+      - name: 检出 main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 恢复 Midway of Madness 构筑缓存
+        uses: actions/cache@v4
+        with:
+          path: .mm-cache
+          key: mm-details-${{ github.run_id }}
+          restore-keys: mm-details-
+
+      - name: 取线上旧数据（社区数据拿不到时沿用）
+        run: |
+          mkdir -p out
+          if git fetch --depth=1 origin data 2>/dev/null && git show FETCH_HEAD:meta_stats.json > out/old_meta_stats.json 2>/dev/null; then
+            echo "已取到 data 分支的 meta_stats.json"
+          else
+            echo "data 分支还没有数据，用 main 分支内置的 midway/meta_stats.json"
+            cp midway/meta_stats.json out/old_meta_stats.json
+          fi
+
+      - name: 生成并校验 meta_stats.json
+        env:
+          STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
+          MATCHES: ${{ github.event.inputs.matches || '5000' }}
+          PYTHONUTF8: '1'
+        run: |
+          if ! [[ "$MATCHES" =~ ^[0-9]+$ ]] || [ "$MATCHES" -lt 500 ] || [ "$MATCHES" -gt 20000 ]; then
+            echo "::error::matches 要是 500~20000 之间的整数（现在是 $MATCHES）"
+            exit 1
+          fi
+          python tools/update_meta_stats.py --matches "$MATCHES" --out out/meta_stats.json \
+            --mm-cache .mm-cache/mm_details.json --fallback out/old_meta_stats.json
+
+      - name: 发布到 data 分支
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin data >/dev/null; then
+            git fetch --depth=1 origin data
+            git worktree add -B data ../publish FETCH_HEAD
+          else
+            git worktree add --detach ../publish
+            git -C ../publish switch --orphan data
+          fi
+          if [ -f ../publish/meta_stats.json ] && python tools/update_meta_stats.py --unchanged ../publish/meta_stats.json out/meta_stats.json; then
+            echo "内容没有实质变化，跳过推送"
+            exit 0
+          fi
+          cp out/meta_stats.json ../publish/meta_stats.json
+          DATE=$(python -c "import json; print(json.load(open('out/meta_stats.json', encoding='utf-8'))['meta']['date'])")
+          cat > ../publish/README.md <<EOF
+          # 选取率参考数据（自动生成）
+
+          这个分支只放迷乱奇境助手的选取率参考数据 \`meta_stats.json\`，由 main 分支的
+          \`.github/workflows/update-meta-stats.yml\` 每天北京时间凌晨 04:00 自动更新，请不要手动修改。
+
+          - 最近一次数据：${DATE}
+          - 生成脚本：\`tools/update_meta_stats.py\`（Steam 全服样本 + Midway of Madness 公开的难度 5+ 胜利构筑）
+          - 助手启动后会在后台从 jsDelivr / GitHub 拉取这个文件，有更新就自动热替换，不用重启。
+          EOF
+          cd ../publish
+          git add meta_stats.json README.md
+          git commit -q -m "数据：选取率参考 ${DATE}"
+          git push origin HEAD:data
+          echo "已推送到 data 分支：${DATE}"
+          curl -fsS --max-time 30 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/meta_stats.json" >/dev/null \
+            && echo "已刷新 jsDelivr 缓存" || echo "jsDelivr 缓存刷新失败（不影响，最多晚几个小时生效）"

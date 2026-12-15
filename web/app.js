@@ -711,15 +711,40 @@ function render(adv) {
     '商店刷新是随机的，这里按配方和价格给出路线，不代表一定能刷到。' + metaFoot(adv.meta_stats_info);
 }
 
-// 页面底部「数据来源」里的选取率口径
+// 页面底部「数据来源」里的选取率口径，以及「更新选取率」按钮（POST /api/update-stats，同步拉取并热替换）
+let statsBusy = false;
 function metaFoot(info) {
-  if (!info) return '';
+  const btn = `<button type="button" id="btn-stats" class="foot-btn"${statsBusy ? ' disabled' : ''} title="立即从 GitHub 拉取最新的选取率参考数据（平时每 24 小时自动检查一次）">${statsBusy ? '更新中…' : '更新选取率'}</button>`;
+  if (!info) return `<br>选取率参考：暂无数据${btn}`;
   const st = info.steam || {}, cm = info.community || {};
   const range = st.from && st.to && st.from !== st.to ? `${st.from} ~ ${st.to}` : (st.to || info.sampled || '?');
-  return `<br>选取率参考（静态数据，随助手发布）：「通关」= Steam 全服连续 ${fmt(st.matches)} 局 / ${fmt(st.players)} 人次（不分难度，通关率 ${st.clear_rate ?? '?'}%，${esc(range)} 采集）`
+  const when = info.origin === 'cache' ? `${esc(info.date || '?')} 数据，每日自动热更新` : `${esc(info.date || '?')} 数据，随助手发布，每天自动检查更新`;
+  return `<br>选取率参考（${when}）${btn}：「通关」= Steam 全服连续 ${fmt(st.matches)} 局 / ${fmt(st.players)} 人次（不分难度，通关率 ${st.clear_rate ?? '?'}%，${esc(range)} 采集）`
     + `里该英雄通关局结算时 6 个装备槽带它的比例；「难5+」= 社区 ${esc(cm.source || 'Midway of Madness')} ${fmt(cm.builds)} 局难度 ${cm.min_difficulty ?? 5}+ 胜利构筑`
     + `（${fmt(cm.heroes)} 位英雄，${esc(cm.as_of || '?')}）里该英雄的纪念品、强化选取率。只反映当时多数玩家的选择，不代表一定最强。`;
 }
+
+async function updateStats() {
+  if (statsBusy) return;
+  statsBusy = true;
+  const b = $('#btn-stats');
+  if (b) { b.disabled = true; b.textContent = '更新中…'; }
+  try {
+    const r = await fetch('/api/update-stats', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json();
+    if (j.error === 'only local') toast('只能在运行助手的电脑上更新选取率');
+    else toast(j.message || (j.updated ? `已热更新至 ${j.date}` : '当前已是最新'));
+    statsBusy = false;
+    if (j.updated) render(await (await fetch('/api/advice')).json());  // SSE 也会推送，这里先刷一次
+  } catch (e) {
+    toast('更新失败：' + e);
+  } finally {
+    statsBusy = false;
+    const b2 = $('#btn-stats');
+    if (b2) { b2.disabled = false; b2.textContent = '更新选取率'; }
+  }
+}
+$('#foot').addEventListener('click', e => { if (e.target.closest('#btn-stats')) updateStats(); });
 
 setInterval(() => {
   if (!last || !last.status) return;

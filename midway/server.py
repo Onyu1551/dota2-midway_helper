@@ -72,6 +72,23 @@ class App:
         self._diag_lock = threading.Lock()
         self._diag_err_logged = False
         self.bad_token_at = 0.0  # 最近一次收到令牌不对的推送：游戏在用旧的 GSI 配置
+        self.stats_updater = None  # 选取率参考热更新（metastats.Updater），由 run.py 设置；测试里不设，不联网
+
+    # ---- 选取率参考热更新 ----
+    def reload_meta(self, ms) -> None:
+        """换上新的选取率参考数据（后台线程或 HTTP 线程调用）：建议缓存失效，悬浮窗、详情页和商店角标马上用新数据。"""
+        with self.lock:
+            self.cat.set_meta(ms)
+            self.version += 1
+        self.broadcast(force=True)
+
+    def update_stats(self) -> dict:
+        """手动更新选取率参考（详情页按钮 / POST /api/update-stats）：同步下载，有变化就热替换。"""
+        if self.stats_updater is None:
+            ms = self.cat.meta
+            return {"ok": False, "updated": False, "date": ms.date() if ms else None, "source": None,
+                    "message": "这次运行没有打开选取率在线更新"}
+        return self.stats_updater.check(force=True)
 
     # ---- 状态 ----
     def on_gsi(self, payload: dict) -> None:
@@ -543,6 +560,11 @@ def make_handler(app: App):
                     return self._json({"error": "only local"}, 403)
                 data = self._body(MAX_API_BODY) or {}
                 return self._json({"ok": True, "windows": overlay.set_topmost(bool(data.get("on", True)))})
+            if path == "/api/update-stats":  # 要联网下载、写 data/，只允许本机触发
+                if not self._is_local():
+                    return self._json({"ok": False, "error": "only local", "message": "只能在运行助手的电脑上更新"}, 403)
+                self._body(MAX_API_BODY)  # 读掉请求体（可以是空的 {}）
+                return self._json(app.update_stats())
             return self._json({"error": "not found"}, 404)
 
         def do_GET(self):

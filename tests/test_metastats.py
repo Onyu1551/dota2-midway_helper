@@ -118,7 +118,7 @@ class LoadTest(unittest.TestCase):
     def test_bundled_file_is_found_and_small(self):
         self.assertEqual(paths.META_STATS_JSON, os.path.join(paths.RESOURCE_DIR, "midway", "meta_stats.json"))
         self.assertLess(os.path.getsize(paths.META_STATS_JSON), 150 * 1024)
-        ms = metastats.load()
+        ms = metastats.load(paths.META_STATS_JSON)  # 只看内置版（本机 data/ 里可能有热更新下载的）
         self.assertTrue(ms)
         info = ms.info()
         self.assertEqual((info["steam"]["matches"], info["steam"]["players"], info["steam"]["clear_rate"]),
@@ -206,7 +206,7 @@ class CoverageTest(unittest.TestCase):
             cls.gd = json.load(f)
         with open(paths.TUJIAN_JSON, encoding="utf-8") as f:
             cls.tj = json.load(f)
-        cls.ms = metastats.load()
+        cls.ms = metastats.load(paths.META_STATS_JSON)
 
     def test_every_tujian_hero_and_augment_matches(self):
         seen = total = 0

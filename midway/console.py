@@ -25,7 +25,7 @@ MB_ICONERROR, MB_ICONINFORMATION = 0x10, 0x40
 MB_SETFOREGROUND, MB_TOPMOST = 0x10000, 0x40000
 TITLE = "迷乱奇境助手"
 # 这些参数的结果要看终端里的输出：无控制台的 exe 从终端带着它们运行时，挂到那个终端上显示
-TERMINAL_FLAGS = ("--check", "--rebuild", "--update-tujian", "--no-float", "--help", "-h")
+TERMINAL_FLAGS = ("--check", "--rebuild", "--update-tujian", "--update-stats", "--no-float", "--help", "-h")
 
 hidden = False  # 本进程是否已经把自己的命令行窗口隐藏了
 

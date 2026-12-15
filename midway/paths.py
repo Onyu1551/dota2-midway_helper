@@ -30,6 +30,11 @@ PROGRESS_JSON = os.path.join(DATA_DIR, "progress.json")
 WATCHLIST_JSON = os.path.join(DATA_DIR, "watchlist.json")
 # 随程序发布的选取率参考数据：放在 midway/ 包里（打包时 build_exe.py 用 --add-data 带上，不在 data/ 里）
 META_STATS_JSON = os.path.join(RESOURCE_DIR, "midway", "meta_stats.json")
+# 每天热更新下载的选取率参考数据：放在 data/ 里（源码和免安装版都可写，打包压缩包时 data/ 整个跳过）。
+# 读取时和上面的内置版比较，用两者中合法且更新的一份（metastats.load）
+META_STATS_CACHE = os.path.join(DATA_DIR, "meta_stats.json")
+# 上次成功检查远端数据的时间（24 小时内不重复检查）
+META_STATS_STAMP = os.path.join(CACHE_DIR, "meta_stats_check.json")
 
 DOTA_APP_ID = "570"
 

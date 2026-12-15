@@ -1,18 +1,29 @@
 """大样本选取率参考：装备 / 古董 / 纪念品 / 技能强化在实际对局里有多少人选。
 
-数据是随程序一起发布的静态文件 midway/meta_stats.json（由 tools/build_meta_stats.py 从原始样本生成）：
+数据有两份，格式相同（schema 1）：
+  - 随程序发布的 midway/meta_stats.json（tools/build_meta_stats.py 或 tools/update_meta_stats.py 生成）；
+  - 每天热更新下载的 data/meta_stats.json：GitHub Actions 每天跑 tools/update_meta_stats.py，发布到仓库的 data 分支，
+    助手启动后在后台线程里检查（24 小时一次），有更新的就原子写入并热替换内存里的数据，不用重启。
+  load() 取两份里合法且更新（meta.generated_at / date）的一份，所以装了更新的版本不会被旧缓存盖掉，缓存坏了也会退回内置版。
+内容：
   - Steam 全服样本：连续 5,000 局迷乱奇境（不分难度），结算时 6 个主装备槽里的装备和古董。
       win_pct = 该英雄通关局里带它的比例，all_pct = 该英雄全部对局里带它的比例，n = 带它的人次。
   - 社区高难样本：Midway of Madness 公开的难度 5（木偶王）及以上胜利构筑，纪念品和镶嵌的强化。
       n5_pct = 该英雄这些构筑里带它的比例，n = 带它的构筑数。
-运行时只读这个文件；文件缺失、损坏或版本不对时 load() 返回空的 MetaStats，所有查询都返回 None，不影响助手启动。
+两份都缺失、损坏或版本不对时 load() 返回空的 MetaStats，所有查询都返回 None，不影响助手启动。只用标准库。
 """
 from __future__ import annotations
 
+import datetime
+import http.client
 import json
 import os
+import threading
+import time
+import urllib.error
+import urllib.request
 
-from . import paths
+from . import __version__, paths
 
 SCHEMA = 1
 MIN_HERO_N = 100  # 该英雄全服样本少于这么多人次时，标记为样本少
@@ -49,9 +60,11 @@ def _rec(arr, kind: str, **extra) -> dict | None:
 
 
 class MetaStats:
-    def __init__(self, data: dict | None = None):
+    def __init__(self, data: dict | None = None, origin: str = "", source: str = ""):
         ok = isinstance(data, dict) and data.get("schema") == SCHEMA and isinstance(data.get("heroes"), dict)
         self.data = data if ok else {}
+        self.origin = origin if ok else ""  # bundled（随程序发布）/ cache（热更新下载的）
+        self.source = source if ok else ""  # 热更新时的下载来源（jsDelivr / GitHub）
         self.heroes: dict = self.data.get("heroes") or {}
         g = self.data.get("global") or {}
         self._antiques: dict = g.get("antiques") or {}
@@ -63,13 +76,18 @@ class MetaStats:
         return bool(self.heroes)
 
     # ---- 口径 ----
+    def date(self) -> str | None:
+        """数据日期（北京时间）：meta.date，旧文件没有时用 generated / sampled。"""
+        return data_date(self.data) if self else None
+
     def info(self) -> dict | None:
         """样本量与采集日期，给界面写「数据来源」用。"""
         if not self:
             return None
         m = self.data.get("meta") or {}
         st, cm = m.get("steam") or {}, m.get("community") or {}
-        return {"sampled": m.get("sampled"),
+        return {"sampled": m.get("sampled"), "date": self.date(), "generated_at": m.get("generated_at"),
+                "origin": self.origin or "bundled",
                 "steam": {k: st.get(k) for k in ("matches", "players", "clear_rate", "from", "to")},
                 "community": {k: cm.get(k) for k in ("source", "builds", "min_difficulty", "heroes", "as_of")}}
 
@@ -123,20 +141,309 @@ class MetaStats:
 
 EMPTY = MetaStats()
 
+# ---------------------------------------------------------------- 校验与版本
 
-def load(path: str | None = None, log=None) -> MetaStats:
-    """读内置的统计文件；读不到或格式不对时返回空的 MetaStats（只在给了 log 时提示一句）。"""
-    path = path or paths.META_STATS_JSON
+TZ = datetime.timezone(datetime.timedelta(hours=8))  # 日期一律按北京时间
+MIN_HEROES = 31  # 热更新数据至少要有这么多英雄（迷乱奇境目前 31 位，新版本只会更多）
+MIN_MATCHES = 500  # 热更新数据的 Steam 全服样本至少这么多局
+_OLDEST = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+_GROUP_LEN = {"antiques": 5, "regulars": 5, "generic_augments": 3, "souvenirs": 3}
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _parse_time(s) -> datetime.datetime | None:
+    if not isinstance(s, str) or not s.strip():
+        return None
+    s = s.strip()
+    try:
+        if len(s) == 10:  # 只有日期：当天北京时间 0 点
+            return datetime.datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=TZ)
+        t = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=TZ)
+
+
+def version_key(data: dict | None) -> datetime.datetime:
+    """数据有多新：meta.generated_at（精确到秒）> meta.date > meta.generated > meta.sampled；都没有时最旧。"""
+    m = (data or {}).get("meta") if isinstance(data, dict) else None
+    if isinstance(m, dict):
+        for k in ("generated_at", "date", "generated", "sampled"):
+            t = _parse_time(m.get(k))
+            if t:
+                return t
+    return _OLDEST
+
+
+def data_date(data: dict | None) -> str | None:
+    m = (data or {}).get("meta") if isinstance(data, dict) else None
+    if not isinstance(m, dict):
+        return None
+    for k in ("date", "generated", "sampled"):
+        if _parse_time(m.get(k)):
+            return m[k]
+    t = _parse_time(m.get("generated_at"))
+    return t.astimezone(TZ).strftime("%Y-%m-%d") if t else None
+
+
+def validate(data, min_heroes: int = MIN_HEROES, min_matches: int = MIN_MATCHES) -> None:
+    """严格检查一份 meta_stats 数据（热更新下载的、云端生成的都要过这一关），不合格抛 ValueError 说明原因。"""
+    def need(cond, why):
+        if not cond:
+            raise ValueError(why)
+
+    need(isinstance(data, dict), "不是 JSON 对象")
+    need(data.get("schema") == SCHEMA, f"schema 不是 {SCHEMA}")
+    need(data.get("fields", FIELDS) == FIELDS, "fields 和本版本的字段顺序不一致")
+    meta = data.get("meta")
+    need(isinstance(meta, dict), "缺少 meta")
+    need(version_key(data) > _OLDEST, "meta 里没有可识别的生成时间")
+    st, cm = meta.get("steam"), meta.get("community")
+    need(isinstance(st, dict) and isinstance(cm, dict), "meta 缺少 steam / community")
+    matches = st.get("matches")
+    need(isinstance(matches, int) and not isinstance(matches, bool), "meta.steam.matches 不是整数")
+    need(matches >= min_matches, f"Steam 样本只有 {matches} 局（至少 {min_matches} 局）")
+    heroes = data.get("heroes")
+    need(isinstance(heroes, dict), "缺少 heroes")
+    need(len(heroes) >= min_heroes, f"只有 {len(heroes)} 位英雄（至少 {min_heroes} 位）")
+    for npc, h in heroes.items():
+        need(isinstance(npc, str) and npc.startswith(HERO_PREFIX), f"英雄键不对：{npc!r}")
+        need(isinstance(h, dict), f"{npc} 不是对象")
+        for k in ("n", "wins", "n5"):
+            need(isinstance(h.get(k), int) and not isinstance(h.get(k), bool) and h[k] >= 0, f"{npc}.{k} 不对")
+        for k in ("share", "match_rate", "clear"):
+            need(_num(h.get(k)), f"{npc}.{k} 不是数字")
+        for k, size in (("items", 3), ("souvenirs", 2), ("augments", 2)):
+            recs = h.get(k)
+            need(isinstance(recs, dict), f"{npc}.{k} 不是对象")
+            for name, rec in recs.items():
+                need(isinstance(rec, list) and len(rec) == size and all(_num(x) for x in rec),
+                     f"{npc}.{k}.{name} 格式不对")
+    g = data.get("global")
+    need(isinstance(g, dict), "缺少 global")
+    for k, size in _GROUP_LEN.items():
+        recs = g.get(k)
+        need(isinstance(recs, dict), f"global.{k} 不是对象")
+        for name, rec in recs.items():
+            need(isinstance(rec, list) and len(rec) == size and all(_num(x) for x in rec[:size - (k in ("antiques", "regulars"))]),
+                 f"global.{k}.{name} 格式不对")
+
+
+def _read(path: str) -> tuple[dict | None, str | None]:
+    """读一个 JSON 文件，返回 (数据, 出错原因)。文件不存在时两个都是 None。"""
     try:
         with open(path, encoding="utf-8") as f:
-            ms = MetaStats(json.load(f))
+            return json.load(f), None
+    except FileNotFoundError:
+        return None, None
     except (OSError, ValueError) as e:
-        if log and not isinstance(e, FileNotFoundError):
-            log(f"选取率参考数据读不出来（{e}），不显示选取率。")
+        return None, str(e) or type(e).__name__
+
+
+def load(path: str | None = None, log=None) -> MetaStats:
+    """读选取率参考数据；读不到或格式不对时返回空的 MetaStats（只在给了 log 时提示一句）。
+    给了 path 时只读这一个文件；不给时比较 data/meta_stats.json（热更新缓存，严格校验）和随程序发布的内置版，
+    取合法且更新的一份（同样新时用缓存：它是手动强制刷新写进去的）。"""
+    if path:
+        data, err = _read(path)
+        if err:
+            if log:
+                log(f"选取率参考数据读不出来（{err}），不显示选取率。")
+            return MetaStats()
+        ms = MetaStats(data, origin="bundled")
+        if data is not None and not ms and log:
+            log(f"选取率参考数据格式不对（{os.path.basename(path)}），不显示选取率。")
+        return ms
+    cands = []
+    cached, err = _read(paths.META_STATS_CACHE)
+    if cached is not None:
+        try:
+            validate(cached)
+            cands.append((version_key(cached), 1, MetaStats(cached, origin="cache", source="热更新缓存")))
+        except ValueError as e:
+            err = str(e)
+    if err and log:
+        log(f"热更新的选取率数据不可用（{err}），改用内置数据。")
+    bundled = load(paths.META_STATS_JSON, log=log)
+    if bundled:
+        cands.append((version_key(bundled.data), 0, bundled))
+    if not cands:
         return MetaStats()
-    if not ms and log:
-        log(f"选取率参考数据格式不对（{os.path.basename(path)}），不显示选取率。")
-    return ms
+    return max(cands, key=lambda c: (c[0], c[1]))[2]
+
+
+# ---------------------------------------------------------------- 热更新（后台线程 / 手动）
+
+REMOTE_URLS = (  # 按顺序尝试：jsDelivr 国内一般能直连，GitHub raw 兜底
+    ("jsDelivr", "https://cdn.jsdelivr.net/gh/Onyu1551/dota2-midway_helper@data/meta_stats.json"),
+    ("GitHub", "https://raw.githubusercontent.com/Onyu1551/dota2-midway_helper/data/meta_stats.json"),
+)
+FETCH_TIMEOUT = 15  # 每个来源最多等这么多秒
+CHECK_INTERVAL = 24 * 3600  # 上次成功检查（或缓存写入）之后，过这么久才再检查
+RECHECK_SLEEP = 3600  # 助手一直开着时，后台线程每隔这么久看一次是否又满 24 小时
+MAX_BYTES = 4 * 1024 * 1024
+USER_AGENT = f"MidwayHelper/{__version__} (+https://github.com/Onyu1551/dota2-midway_helper)"
+
+
+class UpdateError(Exception):
+    pass
+
+
+def _brief(e: Exception) -> str:
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    if isinstance(e, urllib.error.URLError):
+        return f"连不上（{e.reason}）"
+    if isinstance(e, (TimeoutError, OSError)) and not str(e):
+        return "超时"
+    return str(e) or type(e).__name__
+
+
+def fetch_remote(urls=REMOTE_URLS, timeout: float = FETCH_TIMEOUT, opener=None) -> tuple[dict, str, bytes]:
+    """依次从各个来源下载并严格校验，返回第一份合格的 (数据, 来源名, 原始字节)；全部失败抛 UpdateError。"""
+    errors = []
+    for name, url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json",
+                                                       "Cache-Control": "no-cache"})
+            with (opener or urllib.request.urlopen)(req, timeout=timeout) as r:
+                raw = r.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                raise ValueError("文件太大")
+            data = json.loads(raw.decode("utf-8"))
+            validate(data)
+            return data, name, raw
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            errors.append(f"{name} {_brief(e)}")
+    raise UpdateError("；".join(errors) or "没有可用的数据源")
+
+
+def write_atomic(path: str, raw: bytes) -> None:
+    """先写同目录的临时文件再 os.replace：写到一半断电或被杀，原文件也不会坏。"""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def summary_text(ms: MetaStats) -> str:
+    m = ms.data.get("meta") or {}
+    st, cm = m.get("steam") or {}, m.get("community") or {}
+    return f"{st.get('matches') or 0:,} 局全服 / {cm.get('builds') or 0:,} 条难5+"
+
+
+class Updater:
+    """检查远端的 meta_stats.json，比当前用的新就原子写入缓存并调用 apply(新 MetaStats) 热替换。
+    current()：返回当前正在用的 MetaStats；apply(ms)：换掉它（server.App.reload_meta）。
+    后台检查和手动更新共用一把锁，不会同时下载、同时写文件。"""
+
+    def __init__(self, current, apply, log=print, urls=REMOTE_URLS, cache_path: str | None = None,
+                 stamp_path: str | None = None, interval: float = CHECK_INTERVAL, timeout: float = FETCH_TIMEOUT,
+                 opener=None, clock=time.time):
+        self.current, self.apply, self.log = current, apply, log
+        self.urls, self.timeout, self.opener, self.clock = urls, timeout, opener, clock
+        self.cache_path = cache_path or paths.META_STATS_CACHE
+        self.stamp_path = stamp_path or paths.META_STATS_STAMP
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    # ---- 冷却 ----
+    def last_check(self) -> float:
+        """上次成功检查的时间：检查记录和缓存文件修改时间里较晚的一个，都没有时是 0。"""
+        t = 0.0
+        try:
+            t = os.path.getmtime(self.cache_path)
+        except OSError:
+            pass
+        data, _ = _read(self.stamp_path)
+        if isinstance(data, dict) and _num(data.get("ts")):
+            t = max(t, float(data["ts"]))
+        return t
+
+    def due(self) -> bool:
+        """缓存不存在且从没成功检查过，或者距上次成功检查满 interval：需要检查。"""
+        return self.clock() - self.last_check() >= self.interval
+
+    def _stamp(self, source: str, date: str | None) -> None:
+        now = self.clock()
+        rec = {"ts": now, "checked_at": datetime.datetime.fromtimestamp(now, TZ).isoformat(timespec="seconds"),
+               "source": source, "remote_date": date}
+        try:
+            write_atomic(self.stamp_path, json.dumps(rec, ensure_ascii=False).encode("utf-8"))
+        except OSError:
+            pass
+
+    # ---- 检查 ----
+    def check(self, force: bool = False) -> dict:
+        """下载并按需热更新，返回 {ok, updated, date, source, message}。force：手动触发，内容有变（且不比当前旧）也替换。"""
+        if not self._lock.acquire(timeout=2 * self.timeout * max(1, len(self.urls)) + 5):
+            return self._result(False, False, self.current(), None, "正在更新，请稍后再试")
+        try:
+            return self._check(force)
+        finally:
+            self._lock.release()
+
+    def _result(self, ok, updated, ms, source, message) -> dict:
+        return {"ok": ok, "updated": updated, "date": ms.date() if ms else None, "source": source, "message": message}
+
+    def _check(self, force: bool) -> dict:
+        cur = self.current() or MetaStats()
+        try:
+            data, source, raw = fetch_remote(self.urls, self.timeout, self.opener)
+        except UpdateError as e:
+            keep = f"继续使用 {cur.date()} 的数据" if cur else "暂不显示选取率"
+            self.log(f"选取率参考这次没更新（{e}），{keep}。")
+            return self._result(False, False, cur, None, f"数据源暂时连不上，{keep}")
+        self._stamp(source, data_date(data))
+        new_key, cur_key = version_key(data), version_key(cur.data)
+        if new_key > cur_key or (force and new_key >= cur_key and data != cur.data):
+            ms = MetaStats(data, origin="cache", source=source)
+            try:
+                write_atomic(self.cache_path, raw)
+            except OSError as e:  # 写不进 data/（只读目录之类）：这次照样换上，下次启动再下载
+                self.log(f"选取率参考数据存不下来（{e}），只在这次运行中使用。")
+            self.apply(ms)
+            self.log(f"选取率参考已热更新：{ms.date()}（{summary_text(ms)}，来源 {source}）")
+            return self._result(True, True, ms, source, f"已热更新至 {ms.date()}")
+        self.log(f"选取率参考已是最新：{cur.date()}（来源 {source} 的是 {data_date(data)}）")
+        return self._result(True, False, cur, source, "当前已是最新")
+
+    def check_if_due(self) -> dict | None:
+        return self.check() if self.due() else None
+
+    # ---- 后台 ----
+    def start(self, stop: threading.Event | None = None, first_delay: float = 3.0) -> threading.Thread:
+        """启动后台 daemon 线程：先等几秒（不和启动抢网络和磁盘），满 24 小时就检查，之后每小时看一次。"""
+        stop = stop or threading.Event()
+
+        def run():
+            if stop.wait(first_delay):
+                return
+            while True:
+                try:
+                    self.check_if_due()
+                except Exception as e:  # noqa: BLE001 - 后台检查出错只记一行，不影响助手
+                    self.log(f"选取率参考后台检查出错：{e!r}")
+                if stop.wait(RECHECK_SLEEP):
+                    return
+
+        self._thread = threading.Thread(target=run, name="meta-stats-update", daemon=True)
+        self._thread.start()
+        return self._thread
 
 
 # ---------------------------------------------------------------- 生成（tools/build_meta_stats.py 调用）

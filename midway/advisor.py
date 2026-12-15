@@ -49,8 +49,10 @@ class Plan:
 class Catalog:
     def __init__(self, gamedata: dict, tujian: dict | None = None, meta_stats: MetaStats | None = None):
         self.items: dict = gamedata["items"]
-        # 大样本选取率参考（metastats.load()）；没有时各条目的 pick 为 None
+        # 大样本选取率参考（metastats.load()）；没有时各条目的 pick 为 None。
+        # 每天热更新后由 set_meta 整个换掉；meta_rev 进分析缓存的键，换数据后旧缓存不会再被用到
         self.meta = meta_stats if meta_stats is not None else MetaStats()
+        self.meta_rev = 0
         self.game_heroes: dict = gamedata.get("heroes", {})
         self.shop: dict = gamedata.get("shop") or {}
         self.tujian = tujian
@@ -109,6 +111,12 @@ class Catalog:
         for b in leveled_bases:  # 与图鉴一致：有升级版本的基础物品标为 1 级
             if b in self._display:
                 self._display[b] += "（1级）"
+
+    def set_meta(self, meta_stats: MetaStats | None) -> None:
+        """热替换选取率参考数据（后台线程调用）：先换引用再让分析缓存失效，正在算的建议用的还是旧数据，算完不会混进新缓存。"""
+        self.meta = meta_stats if meta_stats is not None else MetaStats()
+        self.meta_rev += 1
+        _analyze_static.cache_clear()
 
     def _tree(self, roots: list[str]) -> set[str]:
         """roots 及其配方树里的全部物品。"""
@@ -262,7 +270,7 @@ def _steps(cat: Catalog, p: Plan) -> list[dict]:
 # ---------------------------------------------------------------- 主分析
 
 @lru_cache(maxsize=256)
-def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tuple = ()) -> dict:
+def _analyze_static(cat_id: int, meta_rev: int, hero_id: str, owned_key: tuple, watch_key: tuple = ()) -> dict:
     cat = _CATALOGS[cat_id]
     owned = Counter(dict(owned_key))
     hero = cat.heroes.get(hero_id) if hero_id else None
@@ -505,7 +513,7 @@ def analyze(cat: Catalog, state: dict, watch: list[str] | tuple = ()) -> dict:
     owned = Counter(bag)
     hero = cat.hero(state.get("hero_name"))
     watch_key = tuple(dict.fromkeys(w for w in watch if w in cat.items))
-    static = _analyze_static(id(cat), hero["id"] if hero else "", tuple(sorted(owned.items())), watch_key)
+    static = _analyze_static(id(cat), getattr(cat, "meta_rev", 0), hero["id"] if hero else "", tuple(sorted(owned.items())), watch_key)
     gold = state.get("gold")
 
     def afford(cost):

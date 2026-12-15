@@ -1,7 +1,7 @@
 @echo off
 rem Midway helper launcher. Normal start uses pythonw: no console window at all,
 rem so nothing pops up over the game. Output goes to logs\helper.log; quit from the floating panel.
-rem Options whose results are printed (--check, --rebuild, --update-tujian, --no-float, --help) run in this window.
+rem Options whose results are printed (--check, --rebuild, --update-tujian, --update-stats, --no-float, --help) run in this window.
 cd /d "%~dp0"
 python -c "import sys" >nul 2>nul
 if errorlevel 1 (
@@ -14,6 +14,7 @@ for %%a in (%*) do (
   if /i "%%~a"=="--check" set "MIDWAY_CONSOLE=1"
   if /i "%%~a"=="--rebuild" set "MIDWAY_CONSOLE=1"
   if /i "%%~a"=="--update-tujian" set "MIDWAY_CONSOLE=1"
+  if /i "%%~a"=="--update-stats" set "MIDWAY_CONSOLE=1"
   if /i "%%~a"=="--no-float" set "MIDWAY_CONSOLE=1"
   if /i "%%~a"=="--help" set "MIDWAY_CONSOLE=1"
   if /i "%%~a"=="-h" set "MIDWAY_CONSOLE=1"

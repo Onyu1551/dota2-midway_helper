@@ -110,7 +110,7 @@ class TeeWithoutConsoleTest(SavedStreams):
 
 class TerminalFlagsTest(unittest.TestCase):
     def test_wants_terminal(self):
-        for argv in (["--check"], ["--rebuild"], ["--update-tujian"], ["--help"], ["-h"], ["--lan", "--no-float"]):
+        for argv in (["--check"], ["--rebuild"], ["--update-tujian"], ["--update-stats"], ["--help"], ["-h"], ["--lan", "--no-float"]):
             self.assertTrue(console.wants_terminal(argv), argv)
         for argv in ([], ["--lan"], ["--port", "3020"], ["--minimize-console"]):
             self.assertFalse(console.wants_terminal(argv), argv)
@@ -315,7 +315,7 @@ class PackagingTest(unittest.TestCase):
         text = raw.decode("ascii")
         self.assertIn('start "" "%MIDWAY_PYW%" run.py %*', text)  # 正常启动：pythonw，没有黑框
         self.assertIn("python run.py %*", text)  # 诊断参数 / 没有 pythonw：在窗口里运行
-        for flag in ("--check", "--rebuild", "--update-tujian", "--no-float", "--help"):
+        for flag in ("--check", "--rebuild", "--update-tujian", "--update-stats", "--no-float", "--help"):
             self.assertIn(f'"{flag}"', text)
         self.assertNotIn("--minimize-console", text)
 

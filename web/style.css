@@ -322,5 +322,12 @@ button.ps-clear:hover { color: #f4d586; background: rgba(231, 189, 95, .10); }
 
 #foot { color: var(--dim); font-size: 11px; padding: 8px 12px 14px; }
 #foot a { color: var(--dim); }
+/* 页脚「更新选取率」：低调的暗金小胶囊，和正文一行，不抢眼 */
+#foot button.foot-btn { display: inline-flex; align-items: center; gap: 4px; margin: 0 2px 0 6px; padding: 0 9px; height: 18px;
+  font-size: 11px; line-height: 16px; vertical-align: 1px; color: #cfae62; background: rgba(231, 189, 95, .06);
+  border: 1px solid rgba(231, 189, 95, .28); border-radius: 999px; box-shadow: none; transition: var(--ease); }
+#foot button.foot-btn::before { content: "↻"; font-size: 11px; opacity: .85; }
+#foot button.foot-btn:hover { color: #f4d586; background: var(--gold-soft); border-color: var(--gold-edge); }
+#foot button.foot-btn:disabled { cursor: progress; color: var(--dim); background: transparent; border-color: var(--line-solid); }
 #toast { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); background: #161b28; padding: 7px 14px;
   border-radius: 8px; border: 1px solid rgba(231, 189, 95, .28); z-index: 9; box-shadow: 0 8px 24px rgba(0, 0, 0, .55); }

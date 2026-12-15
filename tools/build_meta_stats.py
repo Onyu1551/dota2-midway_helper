@@ -159,6 +159,9 @@ def main() -> int:
                       "note": "玩家公开的胜利构筑"},
         "generated": datetime.datetime.now(TZ).strftime("%Y-%m-%d"),
     }
+    now = datetime.datetime.now(TZ)  # 和每日热更新的数据一样记精确的生成时间：助手按它判断内置版和下载的哪份更新
+    meta.update(generated=now.strftime("%Y-%m-%d"), date=now.strftime("%Y-%m-%d"),
+                generated_at=now.isoformat(timespec="seconds"))
     data = metastats.summarize(runs, builds, gd, tj, meta)
     text = metastats.dumps(data)
     json.loads(text)

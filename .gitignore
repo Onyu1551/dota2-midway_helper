@@ -15,6 +15,10 @@ __pycache__/
 build/
 dist/
 
+# tools/update_meta_stats.py 的输出和 Midway of Madness 构筑缓存（GitHub Actions 里用 actions/cache 保存）
+out/
+.mm-cache/
+
 # 临时文件
 *.tmp
 _scratch/
