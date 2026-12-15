@@ -19,6 +19,7 @@ from . import overlay, screencap, shopscan
 INTERVAL_OPEN = 0.5  # 认出商店或纪念品选项以后的截屏间隔（秒）
 INTERVAL_IDLE = 1.0  # 什么都没认出时（全宽搜索另有 shopscan.FULL_EVERY 限制）
 HOLD = 1.2  # 短暂认不出（比如鼠标悬停弹出的说明挡住了图标）时，框和角标保留这么久
+FOCUS_GRACE = 1.5  # 前台短暂不是 Dota（空 / 助手自己的窗口）时，这么久以内仍按刚才的游戏窗口读屏
 
 
 class ShopWatcher:
@@ -33,6 +34,8 @@ class ShopWatcher:
         self.parts_of = shopscan.parts_lookup(cat)
         # 测试时可以换掉：找前台的 Dota 窗口、按窗口取截图函数
         self._foreground = foreground or self._dota_window
+        self._dota_hwnd = None  # 最近一次在前台的 Dota 窗口和时间（_dota_window 的焦点抖动宽限）
+        self._dota_at = 0.0
         self._grab_window = grab_window or screencap.window_grabber
         self._clock = clock
         self.enabled = True  # 商店画框
@@ -119,9 +122,18 @@ class ShopWatcher:
         icon = self._load_icon(name)
         return shopscan.souvenir_crop(*icon) if icon else None
 
-    @staticmethod
-    def _dota_window():
-        hwnd = overlay.foreground_dota()
+    def _dota_window(self):
+        """前台 Dota 窗口的客户区。焦点短暂离开（前台瞬间为空、Steam 通知、点了助手自己的悬浮面板）时，
+        FOCUS_GRACE 秒内仍按刚才的游戏窗口算，框和角标不会撤掉又马上摆回来（看起来像窗口弹出又关闭）。"""
+        kind = overlay.foreground_kind()
+        now = self._clock()
+        if kind == "dota":
+            self._dota_hwnd, self._dota_at = overlay.foreground_window(), now
+            hwnd = self._dota_hwnd
+        elif kind in ("self", "none") and self._dota_hwnd and now - self._dota_at <= FOCUS_GRACE:
+            hwnd = self._dota_hwnd
+        else:
+            hwnd = None
         return screencap.client_rect(hwnd) if hwnd else None
 
     def _publish(self, marks: list, rect: tuple | None = None, hints: list | None = None) -> None:

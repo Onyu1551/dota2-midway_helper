@@ -102,13 +102,20 @@ def _browser_exe() -> str | None:
     return shutil.which("msedge") or shutil.which("chrome")
 
 
+def popen_flags() -> int:
+    """启动外部程序用的 creationflags：Windows 上加 CREATE_NO_WINDOW，被启动的程序万一是控制台程序
+    （比如 PATH 里的 msedge 其实是个 .cmd / 控制台包装），也不会在游戏上面闪一下黑框。其他平台为 0。"""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if IS_WIN else 0
+
+
 def open_window(url: str, size=(460, 900)) -> str:
     """优先用 Edge/Chrome 应用模式打开独立小窗；找不到时用默认浏览器。返回使用的方式。"""
     exe = _browser_exe()
     if exe:
         try:
             subprocess.Popen([exe, f"--app={url}", f"--window-size={size[0]},{size[1]}"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=popen_flags())
             return os.path.basename(exe)
         except OSError:
             pass
@@ -423,18 +430,56 @@ def z_above(a: int | None, b: int | None) -> bool | None:
     return order.index(a) < order.index(b)
 
 
+def window_pid(hwnd: int | None) -> int:
+    """窗口所属进程的 ID；查不到时为 0。"""
+    if not (IS_WIN and hwnd):
+        return 0
+    pid = wintypes.DWORD()
+    if not _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+        return 0
+    return int(pid.value or 0)
+
+
+# 前台窗口的四种情况（foreground_kind）：
+#   dota  = Dota 2 的窗口（含它弹出的子窗口、输入法候选框之类同进程窗口）
+#   self  = 助手自己的窗口（悬浮面板搜索框临时拿到焦点、详情小窗）
+#   none  = 系统正在切换焦点，前台暂时是空的（Alt+Tab、Steam 通知、全屏切换的一瞬间）
+#   other = 别的程序
+FRONT_KINDS = ("dota", "self")
+
+
+def foreground_kind(fg: int | None = None) -> str:
+    """按前台窗口判断现在是谁在前台（见上面四种情况）。fg 不传时取当前前台窗口。"""
+    if not IS_WIN:
+        return "none"
+    fg = fg if fg is not None else (_user32.GetForegroundWindow() or 0)
+    if not fg:
+        return "none"
+    if _is_dota_process(fg):
+        return "dota"
+    if window_pid(fg) == os.getpid() or WINDOW_TITLE in window_title(fg):
+        return "self"
+    return "other"
+
+
+def dota_focus() -> tuple[bool, str]:
+    """(Dota 2 在运行, 前台是谁：dota / self / none / other)。悬浮窗按这个做「切出游戏自动隐藏」的防抖。"""
+    if not IS_WIN:
+        return False, "none"
+    kind = foreground_kind()
+    if kind == "dota":
+        return True, kind
+    return bool(find_dota_window()), kind
+
+
 def dota_state() -> tuple[bool, bool]:
     """(Dota 2 在运行, Dota 2 在前台)。按进程名 dota2.exe 判断前台窗口；
     认不出游戏窗口时返回「没在运行」，调用方就不会因此隐藏悬浮窗。
-    前台是助手自己的详情小窗（标题含「迷乱奇境助手」）时也算在前台：窗口化游戏旁边并排开着详情页、
-    点过去看一眼时，悬浮窗不会跟着消失又出现。"""
-    if not IS_WIN:
-        return False, False
-    fg = _user32.GetForegroundWindow()
-    if fg and _is_dota_process(fg):
-        return True, True
-    running = bool(find_dota_window())
-    return running, running and bool(fg) and WINDOW_TITLE in window_title(fg)
+    前台是助手自己的窗口（本进程的悬浮面板，或标题含「迷乱奇境助手」的详情小窗）时也算在前台：
+    点悬浮面板的搜索框、窗口化游戏旁边并排开着详情页点过去看一眼时，悬浮窗不会跟着消失又出现。
+    这里只看这一瞬间；悬浮窗实际用的是带防抖的 dota_focus + floater.FrontGate。"""
+    running, kind = dota_focus()
+    return running, running and kind in FRONT_KINDS
 
 
 def keep_topmost(hwnd: int | None) -> None:

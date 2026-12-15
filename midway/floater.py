@@ -103,10 +103,44 @@ MARK_COLOR = {k: _hex(v) for k, v in shopscan.MARK_RGB.items()}  # 商店里的�
 OUTLINE = _hex(shopscan.OUTLINE_RGB)
 MARK_RAISE_EVERY = 1.0  # 框显示着时多久重新置顶一次（游戏窗口被激活时可能压到上面）
 MARK_CHECK_DELAY = 400  # 框摆出来多少毫秒后截屏核对一次
-MARK_POOL = 8  # 先建好的框窗口数；第一次显示窗口时可能抢一下焦点，所以不在游戏里临时建
+MARK_POOL = 16  # 先建好的框窗口数；第一次显示窗口时可能抢一下焦点，所以不在游戏里临时建（多出来的框不画）
 # 不用的框挪到这里。不能用 -32000：Windows 把最小化的窗口放在那个位置，Tk 会当成最小化，之后就挪不回来了
 OFFSCREEN = "+-20000+-20000"
-HINT_POOL = 10  # 先建好的选取率角标窗口数：商店主商品最多 4~6 件 + 限时特惠几件，或纪念品三选一（偶尔四个）
+HINT_POOL = 12  # 先建好的选取率角标窗口数：商店主商品最多 4~6 件 + 限时特惠几件，或纪念品三选一（偶尔四个）
+# 「只在 Dota 在前台时显示」的防抖：前台连续这么多次（每次 0.25 秒）都是别的程序才自动隐藏。
+# 前台短暂变成空（Alt+Tab、Steam 通知、焦点切换的一瞬间）或者是助手自己的窗口（点了搜索框）都不算切走
+HIDE_AFTER_TICKS = 4
+
+
+class FrontGate:
+    """判断「Dota 2 算不算在前台」的防抖器（纯逻辑，便于测试）。
+
+    以前每 0.25 秒只看一眼前台窗口：Steam 通知、焦点短暂切换让 GetForegroundWindow 瞬间返回 0，
+    或者玩家点悬浮面板搜索框（前台变成助手自己的窗口），都会被当成「切出游戏」，
+    悬浮窗、商店框、角标马上隐藏、下一刻又显示，看起来就是「弹出窗口又关闭」。
+    现在：前台是 Dota 或助手自己 → 马上算在前台；前台是空的 → 保持上一次的判断；
+    前台是别的程序 → 连续 hide_after 次才算切走。游戏没开时不隐藏。"""
+
+    def __init__(self, hide_after: int = HIDE_AFTER_TICKS):
+        self.hide_after = max(1, int(hide_after))
+        self.front = False  # 防抖后的结果：Dota（或助手自己）在前台
+        self.running = False
+        self.away = 0  # 连续几次前台是别的程序
+
+    def update(self, running: bool, kind: str) -> bool:
+        """喂一次 overlay.dota_focus() 的结果，返回现在该不该自动隐藏（游戏开着、但已经确定切走了）。"""
+        self.running = bool(running)
+        if not running:
+            self.front, self.away = False, 0
+            return False
+        if kind in overlay.FRONT_KINDS:
+            self.front, self.away = True, 0
+        elif kind == "other":
+            self.away += 1
+            if self.away >= self.hide_after:
+                self.front = False
+        # kind == "none"：系统正在切焦点，保持上一次的判断
+        return not self.front
 
 
 def _fmt(n) -> str:
@@ -480,8 +514,7 @@ class ShopMarks:
         if key == self._shown:
             return
         self._shown = key
-        while len(self.wins) < len(marks):
-            self.wins.append(self._make())
+        marks = list(marks)[:len(self.wins)]  # 不在游戏里临时建窗（新窗口第一次显示可能闪一下、抢焦点）
         for w, m in zip(self.wins, marks):
             self._place(w, m)
         for w in self.wins[len(marks):]:
@@ -582,8 +615,7 @@ class SouvenirBadges:
         if key == self._shown:
             return
         self._shown = key
-        while len(self.wins) < len(hints):
-            self.wins.append(self._make())
+        hints = list(hints)[:len(self.wins)]  # 不在游戏里临时建窗（同 ShopMarks.show）
         self.placed = [self._place(w, h, clip) for w, h in zip(self.wins, hints)]
         for w in self.wins[len(hints):]:
             if w["geo"] is not None:
@@ -714,6 +746,9 @@ class Floater:
         self._hidden_user = False  # 快捷键隐藏
         self._hover = False  # 鼠标在圆标上：底色轻微提亮
         self._hidden_auto = False  # 「只在 Dota 在前台时显示」时，切出游戏自动隐藏
+        self._front = FrontGate()  # 前台判断防抖：焦点短暂抖动不隐藏悬浮窗、不撤商店框和角标
+        self._dota_hwnd = None  # 最近一次在前台的 Dota 窗口（焦点短暂离开时，商店框按它核对窗口位置）
+        self._shown_now: bool | None = None  # 圆标现在是显示（True）还是隐藏（False）；None = 还没按可见性设置过
         self._click_through = bool((cfg.get("floater") or {}).get("click_through"))
         f0 = cfg.get("floater") or {}
         # 没拖过圆标（没保存位置）时，圆标跟着游戏窗口放；拖过一次以后就按保存的位置
@@ -846,6 +881,7 @@ class Floater:
         r.deiconify()
         r.update_idletasks()
         self.icon_hwnd = overlay.make_overlay_window(r)
+        self._shown_now = True
         self._apply_opacity()
 
     def _layout_icon(self):
@@ -2136,8 +2172,18 @@ class Floater:
         return not (self._hidden_user or self._hidden_auto)
 
     def _apply_visibility(self):
-        """按「快捷键隐藏」和「切出游戏自动隐藏」显示或隐藏圆标、面板和卡片。"""
-        if self._visible():
+        """按「快捷键隐藏」和「切出游戏自动隐藏」显示或隐藏圆标、面板和卡片。
+        已经是要的状态时什么都不做：反复 withdraw / deiconify 正是「窗口弹出又关闭」的来源之一。
+        重新显示前先把位置设好，再 deiconify，窗口不会先在左上角 (0,0) 或旧位置闪一下；
+        显示后马上补上不抢焦点、不进任务栏、置顶的样式（SWP_NOACTIVATE）。"""
+        want = self._visible()
+        if want == self._shown_now:
+            return
+        self._shown_now = want
+        if want:
+            size = self.px(ICON)
+            self.root.geometry(f"{size}x{size}+{self._pos[0]}+{self._pos[1]}")
+            self.root.update_idletasks()
             self.root.deiconify()
             self.root.update_idletasks()
             self.icon_hwnd = overlay.make_overlay_window(self.root)
@@ -2297,8 +2343,13 @@ class Floater:
         hver, hints = self.shop.hint_snapshot()
         clip = self.shop.rect
         if (marks or hints) and overlay.IS_WIN and (on or sv_on or pick_on):
-            # 读屏线程最多一秒后才发现切出了游戏、或者窗口化时游戏窗口被拖走 / 改了大小，这里先撤，不留在旧位置
+            # 读屏线程最多一秒后才发现切出了游戏、或者窗口化时游戏窗口被拖走 / 改了大小，这里先撤，不留在旧位置。
+            # 前台短暂离开 Dota（Steam 通知、点了悬浮面板的搜索框）时按防抖后的结果，用最近的游戏窗口核对位置，
+            # 不会撤掉又马上摆回来（闪一下）
             fg = overlay.foreground_dota()
+            gate = getattr(self, "_front", None)
+            if fg is None and gate is not None and gate.front:
+                fg = getattr(self, "_dota_hwnd", None)
             if fg is None or self.shop.stale(screencap.client_rect(fg)):
                 on = sv_on = pick_on = False
         # 两种角标各听各的开关：商店装备（basis=win）和纪念品（basis=n5）
@@ -2381,10 +2432,11 @@ class Floater:
                 self.set_opacity(config.float_opacity(f))
             if bool(f.get("click_through")) != self._click_through:  # 详情页改了设置
                 self.set_click_through(bool(f.get("click_through")), save=False)
-            auto = False
-            if f.get("only_with_dota"):
-                running, front = overlay.dota_state()
-                auto = running and not front  # 没开游戏时照常显示
+            running, kind = overlay.dota_focus()
+            if kind == "dota":
+                self._dota_hwnd = overlay.foreground_window()
+            away = self._front.update(running, kind)  # 防抖：焦点短暂抖动不算切出游戏
+            auto = bool(f.get("only_with_dota")) and away  # 没开游戏时照常显示
             if auto != self._hidden_auto:
                 self._hidden_auto = auto
                 self._apply_visibility()
