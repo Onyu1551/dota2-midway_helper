@@ -142,7 +142,8 @@ class AdvisorTest(unittest.TestCase):
         adv = advisor.analyze(self.cat_tj, state("item_d", "item_a", "item_b", "item_e", hero="npc_dota_hero_x"))
         self.assertNotIn("item_d", self.names(adv["craftable"]) + self.names(adv["near"]))
         self.assertNotIn("item_d", [t["name"] for s in adv["shopping"] for t in s["targets"]])
-        self.assertEqual(adv["pool_owned"], [{"name": "item_d", "cn": "丁古董"}])
+        self.assertEqual(adv["pool_owned"], [{"name": "item_d", "cn": "丁古董", "price": 1000, "owned": True,
+                                              "watched": False, "pick": None}])
         self.assertNotIn("item_d", self.names(adv["pool_antiques"]))
         self.assertNotIn({"name": "item_d", "cn": "丁古董"},
                          [t for it in adv["inventory"] for t in it["into"]])

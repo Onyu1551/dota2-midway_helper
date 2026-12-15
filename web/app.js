@@ -32,8 +32,9 @@ document.querySelectorAll('.card h2').forEach(h => {
 
 // ---------- 选取率参考（内置的大样本统计，见 midway/metastats.py）----------
 const pctText = v => `${v >= 10 || v === 0 ? Math.round(v) : Number(v).toFixed(1)}%`;
-function pickBadge(p) {
-  if (!p) return '';
+// 选取率的显示文字、悬停说明和样式；pickBadge 和商店图标墙共用
+function pickInfo(p) {
+  if (!p) return null;
   const info = (last && last.meta_stats_info) || {};
   const st = info.steam || {}, cm = info.community || {};
   const hero = last && last.hero ? last.hero.cn : '本英雄';
@@ -55,7 +56,11 @@ function pickBadge(p) {
       : `${src}中本英雄没有它的记录，这是全英雄${p.basis === 'pool' ? '（商店池里有它的英雄）' : ''}的通关局选取率 ${pct}%，全对局 ${p.all_pct}%（${fmt(p.n)}/${fmt(p.sample)} 人次）`;
   }
   const cls = ['badge pick', pct >= 30 && 'hot', (pct === 0 || p.low_sample) && 'low', p.scope !== 'hero' && 'global'].filter(Boolean).join(' ');
-  return `<span class="${cls}" title="${esc(title)}">${esc(text)}</span>`;
+  return { text, title, pct, cls };
+}
+function pickBadge(p) {
+  const i = pickInfo(p);
+  return i ? `<span class="${i.cls}" title="${esc(i.title)}">${esc(i.text)}</span>` : '';
 }
 function heroMeta(adv) {
   const m = adv.hero && adv.hero.meta, st = ((adv.meta_stats_info || {}).steam) || {};
@@ -189,7 +194,7 @@ function renderWatch(adv) {
   if (!adv.hero) return '<div class="empty">进入游戏（或在手动模式里选英雄）后，可以给本英雄的装备加关注。</div>';
   const list = adv.watch || [];
   if (!list.length) {
-    return '<div class="empty">点物品旁边的 ☆ 加关注（下面的合成列表和本英雄商店池里都有），游戏里右键悬浮面板上的物品名也可以。'
+    return '<div class="empty">点物品旁边的 ☆ 或「本英雄商店池」里的图标加关注，游戏里点悬浮面板「商店选装」里的图标、右键物品名也可以。'
       + '关注的物品不管进度多少都会单独列出缺件，购物清单也先考虑它们。</div>';
   }
   return list.map(e => {
@@ -311,20 +316,43 @@ function renderInv(inv) {
       it.into && it.into.length ? '可用来合成：' + it.into.map(t => t.cn).join('、') : '')).join('')}</div>`).join('');
 }
 
+// 本英雄商店池：仿 Dota 2 商店的图标墙。整个格子就是关注按钮（data-watch，和 ☆ 共用点击处理），
+// 悬停（data-item）弹出 #tip 典藏卡片，data-note 补一行选取率口径和操作说明
+const SHOP_HOT = 20;  // 选取率 ≥20% 的角标用亮金字
+function shopTile(p, kind, owned) {
+  const info = pickInfo(p.pick);
+  const pct = p.pick && p.pick.win_pct || 0;
+  const notes = [info && info.title, p.ach_new && '还没打造过，做出来「打造古董」成就 +1', owned && '已拥有',
+    p.watched ? '点击图标取消收藏' : '点击图标加入收藏（悬浮面板会优先列出它还缺什么）'].filter(Boolean);
+  const cls = ['shop-tile', kind, p.watched && 'on', owned && 'owned'].filter(Boolean).join(' ');
+  const ico = (itemInfo.get(p.name) || {}).icon
+    ? `<img src="/icons/${encodeURIComponent(p.name)}.png" alt="" loading="lazy" onerror="this.remove()">` : '';
+  const prog = !owned && p.progress > 0 ? `<i class="tile-prog" style="width:${Math.round(p.progress * 100)}%"></i>` : '';
+  return `<button type="button" class="${cls}" data-watch="${esc(p.name)}" data-on="${p.watched ? 1 : 0}" data-item="${esc(p.name)}"
+      data-note="${esc(notes.join('。'))}" aria-pressed="${p.watched ? 'true' : 'false'}" aria-label="${esc(p.cn)}">
+    <span class="tile-ico"><span class="tile-fb">${esc(p.cn)}</span>${ico}${prog}
+      <span class="tile-star">${p.watched ? '★' : '☆'}</span>${owned ? '<span class="tile-own">✓</span>' : ''}
+      ${pct > 0 ? `<span class="tile-pct${pct >= SHOP_HOT ? ' hot' : ''}">${pctText(pct).replace('.0%', '%')}</span>` : ''}</span>
+    <span class="tile-name">${esc(p.cn)}</span></button>`;
+}
+// 组内按通关局选取率从高到低，同分按价格从高到低
+const shopOrder = (a, b) => ((b.pick && b.pick.win_pct) || 0) - ((a.pick && a.pick.win_pct) || 0)
+  || (b.price || 0) - (a.price || 0) || String(a.cn).localeCompare(String(b.cn), 'zh-CN');
+
 function renderPool(adv) {
   if (!adv.hero) return '<div class="empty">识别到英雄后显示该英雄能刷出的古董和成品装备。</div>';
   if (!adv.hero.known_pool) return '<div class="empty">没有这个英雄的商店池数据。</div>';
-  let html = `<div class="sub dim">数据来自${adv.pool_source === 'game' ? '本机游戏文件' : '迷乱奇境图鉴'}。点 ☆ 加关注。</div>`;
-  if (adv.pool_owned && adv.pool_owned.length) {
-    html += `<div class="sub">已拥有（不再推荐）：<span class="yes">${adv.pool_owned.map(p => esc(p.cn)).join('、')}</span></div>`;
-  }
-  html += '<div class="sub">古董（关注的在前，其余按进度排序）</div>';
-  html += adv.pool_antiques.map(p => `<div class="entry"><div class="title">${starBtn(p.name, p.watched)}<span class="name">${itemName(p.name, p.cn)}</span>
-      ${p.ach_new ? ACH_BADGE : ''}${pickBadge(p.pick)}<span class="price">${fmt(p.price)}</span>${progressBar(p.progress)}</div></div>`).join('');
-  if (adv.pool_items.length) {
-    html += `<div class="sub" style="margin-top:6px">成品装备</div><div class="chips">${adv.pool_items.map(p =>
-      `<span class="chip-wrap">${starBtn(p.name, p.watched)}${itemChip(p.name, `${p.cn} ${fmt(p.price)}`, p.owned ? 'have' : '')}${pickBadge(p.pick)}</span>`).join('')}</div>`;
-  }
+  const seen = new Set();
+  const anti = [...(adv.pool_antiques || []).map(p => [p, false]), ...(adv.pool_owned || []).map(p => [p, true])]
+    .filter(([p]) => !seen.has(p.name) && seen.add(p.name));
+  const groups = [
+    ['专属古董', 'antique', anti.sort((a, b) => shopOrder(a[0], b[0]))],
+    ['常规成品', 'item', (adv.pool_items || []).map(p => [p, !!p.owned]).sort((a, b) => shopOrder(a[0], b[0]))],
+  ].filter(g => g[2].length);
+  let html = `<div class="sub dim shop-hint" title="商店池数据来自${adv.pool_source === 'game' ? '本机游戏文件' : '迷乱奇境图鉴'}">点击图标即可加入 / 取消收藏，按通关局选取率排序</div>`;
+  html += groups.map(([title, kind, list]) => `<div class="shop-group ${kind}">
+      <div class="shop-head"><span class="t">${title}</span><span class="n">${list.length} 件</span></div>
+      <div class="shop-grid">${list.map(([p, owned]) => shopTile(p, kind, owned)).join('')}</div></div>`).join('');
   return html;
 }
 

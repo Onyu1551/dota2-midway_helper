@@ -121,6 +121,16 @@ class ServerTest(unittest.TestCase):
         for text in ("商店洗强化小技巧，百分百出纯净大炮", "把带邪异的恶魔刀锋丢地上", "用来合成极和大鞋"):
             self.assertIn(text, html)
         self.assertEqual(get(self.base + "/static/app.js")[0], 200)
+        # 本英雄商店池：Dota 2 商店风格图标墙，整格就是关注按钮（data-watch），悬停走 #tip（data-item）
+        self.assertIn('id="sec-pool"', html)
+        js = get(self.base + "/static/app.js")[1].decode("utf-8")
+        self.assertIn("点击图标即可加入 / 取消收藏，按通关局选取率排序", js)
+        self.assertRegex(js, r'class="\$\{cls\}" data-watch="\$\{esc\(p\.name\)\}" data-on=.*data-item=')
+        for name in ("专属古董", "常规成品", "shop-tile", "tile-star", "tile-pct", "tile-own", "tile-name"):
+            self.assertIn(name, js)
+        css = get(self.base + "/static/style.css")[1].decode("utf-8")
+        self.assertIn("grid-template-columns: repeat(auto-fill", css)
+        self.assertIn("text-overflow: ellipsis", css)
         for bad in ("/static/../run.py", "/static/..%2frun.py", "/static/"):
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 get(self.base + bad)

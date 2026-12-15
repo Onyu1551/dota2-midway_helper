@@ -47,7 +47,15 @@ MAX_PANEL_RATIO = 0.78  # 面板最高占屏幕工作区的比例，超出部分
 # 字号（磅，系统缩放 100% 时 1 磅 = 4/3 像素）。创建字体时换算成负数字号（像素）：进程开了 Per-Monitor V2，
 # Tk 的正数磅值按启动时的 DPI 换算、而且只能取整数磅，乘上 0.85、1.35 这类倍率后会和框的大小对不上；
 # 负数像素字号和 px() 用同一个倍率、同一种取整，字和框一起变
-FONT_PT = {"body": 11, "bold": 11, "head": 12, "num": 16, "char": 15, "tiny": 8}
+FONT_PT = {"body": 11, "bold": 11, "head": 12, "num": 16, "char": 15, "tiny": 8, "tile": 7.5}
+# 「商店选装」图标墙（仿 Dota 2 商店）：每格是 88×64 原版图标等比缩到 58×42，格间距 5，组标题行高 20（逻辑像素）
+TILE_W, TILE_H, TILE_GAP, GRID_HEAD_H = 58, 42, 5, 20
+HOT_PCT = 20  # 选取率角标：≥20% 用亮金字
+TILE_LINE = {"antique": "#5e4a24", "item": "#343c4e"}  # 未收藏时的细边：古董古铜金、成品冷灰
+TILE_FOOT = "#a3803c"  # 古董格子底边的古铜金细条
+TILE_HOVER = {"antique": "#f4d586", "item": "#aab8d4"}
+TILE_TAG_BG = "#05070a"  # 角标底色（星标、✓、选取率）
+TILE_PCT_FG = "#cfe0f2"
 FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
 # 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
 WINDOW_NAME = "MidwayHelperFloat"
@@ -73,6 +81,7 @@ def metrics(dpi_scale: float, user_scale: float) -> dict:
 
     return {"scale": s, "icon": px(ICON), "panel_w": px(PANEL_W), "tip_w": px(TIP_W),
             "item_icon": px(ITEM_ICON_H), "tip_icon": px(TIP_ICON_H),
+            "tile_w": px(TILE_W), "tile_h": px(TILE_H), "tile_gap": max(2, px(TILE_GAP)),
             "fonts": {k: font_px(v, s) for k, v in FONT_PT.items()}}
 
 
@@ -126,6 +135,51 @@ def _missing_text(e: dict, max_groups: int = 2) -> list[tuple]:
             segs.append((label(g), "gold", g["name"]))
         return segs + [(f" 共 {_fmt(e.get('remaining'))}", "dim")]
     return [(f"  缺 {sum(g.get('count', 1) for g in groups)} 件，共 {_fmt(e.get('remaining'))}", "dim")]
+
+
+def pct_text(v) -> str:
+    """选取率角标文字：≥10% 取整（41%），不到 10% 留一位小数（4.5%，整数时不写 .0）。0 或没有数据时为空。"""
+    if not isinstance(v, (int, float)) or v <= 0:
+        return ""
+    if v >= 10:
+        return f"{round(v)}%"
+    return f"{v:.1f}".rstrip("0").rstrip(".") + "%"
+
+
+def shop_grid(adv: dict) -> dict | None:
+    """「商店选装」图标墙的数据：本英雄商店池分「专属古董」「常规成品」两组，
+    组内按通关局选取率从高到低排（同分按价格从高到低，再按名字），已经拥有的古董也列出来（标 ✓）。
+    没有英雄或不知道商店池时返回 None。纯函数，便于测试。"""
+    hero = adv.get("hero")
+    if not hero or not hero.get("known_pool"):
+        return None
+
+    def tile(p: dict, kind: str, owned: bool) -> dict:
+        pct = (p.get("pick") or {}).get("win_pct") or 0
+        return {"name": p["name"], "cn": p.get("cn") or p["name"], "price": p.get("price") or 0, "kind": kind,
+                "watched": bool(p.get("watched")), "owned": owned, "pct": float(pct), "pct_text": pct_text(pct),
+                "hot": pct >= HOT_PCT}
+
+    def order(t):
+        return -t["pct"], -t["price"], t["cn"]
+
+    anti, seen = [], set()
+    for p, owned in [(p, False) for p in adv.get("pool_antiques") or []] + \
+                    [(p, True) for p in adv.get("pool_owned") or []]:
+        if p["name"] not in seen:
+            seen.add(p["name"])
+            anti.append(tile(p, "antique", owned))
+    items = [tile(p, "item", bool(p.get("owned"))) for p in adv.get("pool_items") or []]
+    groups = [{"title": title, "kind": kind, "tiles": sorted(tiles, key=order)}
+              for title, kind, tiles in (("专属古董", "antique", anti), ("常规成品", "item", items)) if tiles]
+    if not groups:
+        return None
+    return {"groups": groups, "watched": sum(t["watched"] for g in groups for t in g["tiles"])}
+
+
+def grid_columns(avail: int, tile_w: int, gap: int) -> int:
+    """可用宽度 avail 里每行放得下几个格子（至少 1 个）。"""
+    return max(1, (int(avail) + gap) // (tile_w + gap))
 
 
 def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5, max_watch: int = 5) -> dict:
@@ -269,8 +323,10 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
         if aug_lines:
             lines.append([("强化", "h_aug")])
             lines += aug_lines
-        if not (watch or craft_all or ready_all or near or shop):
-            lines.append([("身上的物品还没凑出合成路线，买到第一个组件后这里会提示。", "dim")])
+        opening = not (watch or craft_all or ready_all or near or shop)
+        if opening:
+            lines.append([("点上面「商店选装」里的图标收藏本局目标装；买到第一个组件后这里会提示合成路线。"
+                           if shop_grid(adv) else "身上的物品还没凑出合成路线，买到第一个组件后这里会提示。", "dim")])
         anti = (adv.get("progress") or {}).get("antiques") or {}
         if anti and not anti.get("complete"):
             lines.append([("成就：打造古董 ", "dim"), (f"{anti.get('count', 0)}/{anti.get('target', 0)}", "gold"),
@@ -282,6 +338,7 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
         header = (hero.get("cn") or "?") + (f" Lv{hero['level']}" if hero.get("level") else "")
     else:
         header = "手动模式" if manual else "迷乱奇境助手"
+    grid = shop_grid(adv) if hero else None
     return {
         "state": state,
         "badge": len(craft_all) or len(ready_all),
@@ -291,6 +348,9 @@ def compose(adv: dict, max_craft: int = 5, max_near: int = 4, max_shop: int = 5,
         "header": header,
         "gold_text": f"{_fmt(gold)} 金" if gold is not None else "",
         "lines": lines,
+        # 商店选装图标墙；opening：刚开局（没关注、也没有能合成 / 能推进的东西），面板默认展开图标墙
+        "grid": grid,
+        "opening": bool(grid) and not (watch or craft_all or ready_all or near or shop),
     }
 
 
@@ -656,6 +716,12 @@ class Floater:
         self._tip_h = self.px(120)
         self._tip_y = 0  # 卡片上次对齐的鼠标所在行（屏幕坐标），重新量高度后按它重新摆放
         self.tip_hwnd = None
+        # 「商店选装」图标墙：_grid_user 是玩家手动点折叠头选的展开 / 收起（None = 按开局规则自动），换英雄时清掉
+        self._grid_user: bool | None = None
+        self._grid_hero = None
+        self.grid_cv: tk.Canvas | None = None
+        self._grid_tiles: list[dict] = []
+        self._grid_hover: int | None = None
         self._init_fonts()
         self._build_icon()
         self._build_panel()
@@ -686,9 +752,11 @@ class Floater:
             return tkfont.Font(root=self.root, family=fam, size=font_px(FONT_PT[key], self.scale), weight=weight)
 
         self._fonts = {"body": mk("body"), "bold": mk("bold", "bold"), "head": mk("head", "bold"),
-                       "num": mk("num", "bold"), "char": mk("char", "bold"), "tiny": mk("tiny")}
+                       "num": mk("num", "bold"), "char": mk("char", "bold"), "tiny": mk("tiny"),
+                       "tile": mk("tile", "bold")}
         self.f_body, self.f_bold, self.f_head = self._fonts["body"], self._fonts["bold"], self._fonts["head"]
         self.f_num, self.f_char, self.f_tiny = self._fonts["num"], self._fonts["char"], self._fonts["tiny"]
+        self.f_tile = self._fonts["tile"]
 
     def _apply_fonts(self):
         """按当前倍率改字号。Tk 的命名字体改了以后，所有用它的控件、标签样式和画布文字自动跟着变。"""
@@ -796,6 +864,11 @@ class Floater:
         for tag, color in (("h_ok", C["ok"]), ("h_warn", C["warn"]), ("h_info", C["info"]), ("h_aug", C["aug"]),
                            ("h_star", C["gold"])):
             t.tag_configure(tag, font=self.f_bold, foreground=color)
+        # 「商店选装」折叠头：暗金字的一整行，点一下展开 / 收起图标墙
+        t.tag_configure("grid_head", font=self.f_bold, foreground=C["note_fg"])
+        t.tag_bind("grid_toggle", "<ButtonRelease-1>", lambda e: self.toggle_grid())
+        t.tag_bind("grid_toggle", "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind("grid_toggle", "<Leave>", lambda e: t.configure(cursor="arrow"))
         self._layout_panel()
         for seq in ("<Button-1>", "<B1-Motion>", "<Double-1>", "<Triple-1>"):
             t.bind(seq, lambda e: "break")  # 只读展示，禁止选中文字
@@ -829,6 +902,7 @@ class Floater:
         t.tag_configure("entry", lmargin2=px(12))
         for tag in ("h_ok", "h_warn", "h_info", "h_aug", "h_star"):
             t.tag_configure(tag, spacing1=px(9), spacing3=px(1))
+        t.tag_configure("grid_head", spacing1=px(5), spacing3=px(3))
         self._layout_adjust()
 
     def _make_btn(self, parent, text: str, cmd) -> tk.Label:
@@ -1149,9 +1223,22 @@ class Floater:
         self.l_hero.configure(text=v["header"])
         self.l_gold.configure(text=v["gold_text"])
         t = self.txt
+        top = t.yview()[0]  # 刷新内容（比如点图标收藏）后滚动位置不跳回顶部
         t.configure(state="normal")
-        t.delete("1.0", "end")
-        for i, line in enumerate(v["lines"]):
+        t.delete("1.0", "end")  # 嵌在文字区里的图标墙画布会跟着销毁
+        self.grid_cv, self._grid_tiles, self._grid_hover = None, [], None
+        blocks: list = list(v["lines"])
+        if v.get("grid"):  # 图标墙放在顶部提示行（穿透、连接提示）下面、正文上面
+            n_notes = 0
+            while n_notes < len(blocks) and blocks[n_notes] and blocks[n_notes][0][1] == "note":
+                n_notes += 1
+            blocks.insert(n_notes, None)
+        for i, line in enumerate(blocks):
+            if line is None:
+                self._insert_grid(t, v["grid"])
+                if i < len(blocks) - 1:
+                    t.insert("end", "\n")
+                continue
             first = line[0][1] if line else ""
             extra = () if first.startswith("h_") or first == "note" else ("entry",)
             for seg in line:
@@ -1166,12 +1253,175 @@ class Floater:
                         for tg in tags[1:]:
                             t.tag_add(tg, idx)
                 t.insert("end", text, tags)
-            if i < len(v["lines"]) - 1:
+            if i < len(blocks) - 1:
                 t.insert("end", "\n", extra)
         t.configure(state="disabled")
         self._fit_panel()
+        if top > 0:
+            t.yview_moveto(top)
         if self._tip_item:
             self.root.after(60, self._recheck_tip)
+
+    # ---------------------------------------------------------------- 商店选装图标墙
+    def grid_open(self) -> bool:
+        """图标墙现在该不该展开：玩家点过折叠头就按他选的；否则刚开局（没关注、没合成路线）时展开。"""
+        v = self._view
+        if not v or not v.get("grid"):
+            return False
+        return self._grid_user if self._grid_user is not None else bool(v.get("opening"))
+
+    def toggle_grid(self, on: bool | None = None):
+        """点折叠头：展开 / 收起图标墙。本英雄期间记住这个选择，换英雄后重新按开局规则来。"""
+        self._grid_user = (not self.grid_open()) if on is None else bool(on)
+        self._hide_tip()
+        if self.panel_open and self._visible():
+            self._render_panel()
+
+    def _grid_avail(self) -> int:
+        """图标墙画布宽度：面板宽 − 两层边框 − 文字区左右内边距，再留 1 像素免得被文字区折到下一行。"""
+        return max(self.px(60), self._panel_w_px() - 4 - 2 * int(str(self.txt.cget("padx"))) - 1)
+
+    def _insert_grid(self, t: tk.Text, g: dict):
+        opened = self.grid_open()
+        head = ("▾ 商店选装（点图标加 / 取消收藏，按通关局选取率排序）" if opened
+                else "▸ 商店选装（点图标加收藏）")
+        t.insert("end", head, ("grid_head", "grid_toggle"))
+        if g.get("watched"):
+            t.insert("end", f"  ★ 已收藏 {g['watched']}", ("gold", "grid_toggle"))
+        if opened:
+            t.insert("end", "\n")
+            self.grid_cv = self._build_grid(g)
+            t.window_create("end", window=self.grid_cv, align="top")
+
+    def _build_grid(self, g: dict) -> tk.Canvas:
+        """画图标墙：组标题 + 一格一格的图标瓦片（Dota 2 商店的 88×64 图标等比缩小），尺寸全部随悬浮窗大小缩放。"""
+        px = self.px
+        tw, th, gap = px(TILE_W), px(TILE_H), max(2, px(TILE_GAP))
+        avail = self._grid_avail()
+        cols = grid_columns(avail, tw, gap)
+        x0 = (avail - (cols * tw + (cols - 1) * gap)) // 2
+        cv = tk.Canvas(self.txt, width=avail, height=10, bg=C["bg"], highlightthickness=0, bd=0,
+                       cursor="hand2", takefocus=0)
+        tiles: list[dict] = []
+        y = 0
+        for gi, grp in enumerate(g["groups"]):
+            hh = px(GRID_HEAD_H)
+            color = C["gold"] if grp["kind"] == "antique" else C["info"]
+            tid = cv.create_text(x0, y + hh / 2, text=grp["title"], anchor="w", fill=color, font=self.f_bold)
+            bx = cv.bbox(tid)[2] if cv.bbox(tid) else x0
+            cv.create_text(bx + px(6), y + hh / 2, text=f"{len(grp['tiles'])} 件", anchor="w", fill=C["hint"],
+                           font=self.f_tile)
+            y += hh
+            for i, tl in enumerate(grp["tiles"]):
+                r, c = divmod(i, cols)
+                X, Y = x0 + c * (tw + gap), y + r * (th + gap)
+                tiles.append(self._draw_tile(cv, tl, X, Y, tw, th))
+            rows = -(-len(grp["tiles"]) // cols)
+            y += rows * (th + gap) - gap + (px(8) if gi < len(g["groups"]) - 1 else px(3))
+        cv.configure(height=y)
+        self._grid_tiles = tiles
+        cv.bind("<Motion>", self._grid_motion)
+        cv.bind("<Leave>", self._grid_leave)
+        cv.bind("<ButtonRelease-1>", self._grid_click)
+        cv.bind("<MouseWheel>", self._grid_wheel)
+        cv.bind("<Control-MouseWheel>", self._wheel_scale)
+        return cv
+
+    def _draw_tile(self, cv: tk.Canvas, tl: dict, X: int, Y: int, tw: int, th: int) -> dict:
+        """一个格子：图标 + 状态边框（收藏 2px 暖金 / 拥有 翡翠绿 / 古董古铜金细边 / 成品冷灰细边）
+        + 右上角金色 ★（已收藏）+ 左上角绿色 ✓（已拥有）+ 右下角选取率小底签。"""
+        px = self.px
+        cv.create_rectangle(X, Y, X + tw, Y + th, fill=C["icon"], outline="")
+        img = self._image(tl["name"], TILE_H)
+        if img is not None:
+            cv.create_image(X + tw / 2, Y + th / 2, image=img)
+        else:  # 没有图标：写短名
+            cv.create_text(X + tw / 2, Y + th / 2, text=tl["cn"][:4], fill=C["text"], font=self.f_tile,
+                           width=tw - 4)
+        if tl["owned"]:  # 已拥有：图标压暗一点
+            cv.create_rectangle(X, Y, X + tw, Y + th, fill="#000000", outline="", stipple="gray25")
+        if tl["kind"] == "antique" and not tl["watched"] and not tl["owned"]:
+            fh = max(2, px(2))
+            cv.create_rectangle(X, Y + th - fh, X + tw, Y + th, fill=TILE_FOOT, outline="")
+        if tl["watched"]:
+            color, width = C["gold"], max(2, px(2))
+        elif tl["owned"]:
+            color, width = C["ok"], max(2, px(1.5))
+        else:
+            color, width = TILE_LINE[tl["kind"]], max(1, px(1))
+        # 线宽 w 的矩形边框以坐标为中心向两边画：往里收半个线宽，整个框都在格子里
+        o = width / 2
+        border = cv.create_rectangle(X + o, Y + o, X + tw - o, Y + th - o, outline=color, width=width)
+        f = self.f_tile
+        lh = f.metrics("linespace")
+        if tl["watched"]:
+            s = lh + px(1)
+            cv.create_rectangle(X + tw - s - width, Y + width, X + tw - width, Y + width + s, fill=TILE_TAG_BG,
+                                outline="")
+            cv.create_text(X + tw - width - s / 2, Y + width + s / 2, text="★", fill=C["gold"], font=f)
+        if tl["owned"]:
+            s = lh + px(1)
+            cv.create_rectangle(X + width, Y + width, X + width + s, Y + width + s, fill=TILE_TAG_BG, outline="")
+            cv.create_text(X + width + s / 2, Y + width + s / 2, text="✓", fill=C["ok"], font=f)
+        if tl["pct_text"]:
+            w = f.measure(tl["pct_text"]) + 2 * px(2)
+            x1, y1 = X + tw - width, Y + th - width
+            cv.create_rectangle(x1 - w, y1 - lh, x1, y1, fill=TILE_TAG_BG, outline="")
+            cv.create_text(x1 - w / 2, y1 - lh / 2, text=tl["pct_text"], font=f,
+                           fill=C["gold"] if tl["hot"] else TILE_PCT_FG)
+        return {"name": tl["name"], "rect": (X, Y, X + tw, Y + th), "border": border, "color": color,
+                "kind": tl["kind"], "watched": tl["watched"], "owned": tl["owned"], "pct_text": tl["pct_text"]}
+
+    def _grid_hit(self, x: float, y: float) -> int | None:
+        for i, tl in enumerate(self._grid_tiles):
+            x0, y0, x1, y1 = tl["rect"]
+            if x0 <= x < x1 and y0 <= y < y1:
+                return i
+        return None
+
+    def _set_grid_hover(self, i: int | None):
+        if i == self._grid_hover or self.grid_cv is None:
+            return
+        for j, bright in ((self._grid_hover, False), (i, True)):
+            if j is not None and j < len(self._grid_tiles):
+                tl = self._grid_tiles[j]
+                color = tl["color"]
+                if bright:  # 悬停：边框提亮（收藏的金框换成更亮的金）
+                    color = C["note_fg"] if tl["watched"] else ("#9bf0c6" if tl["owned"] else TILE_HOVER[tl["kind"]])
+                self.grid_cv.itemconfigure(tl["border"], outline=color)
+        self._grid_hover = i
+
+    def _grid_motion(self, e):
+        i = self._grid_hit(e.x, e.y)
+        self._set_grid_hover(i)
+        if i is None:
+            self._tip_leave()
+            return
+        if self._tip_hide_job:
+            self.root.after_cancel(self._tip_hide_job)
+            self._tip_hide_job = None
+        name = self._grid_tiles[i]["name"]
+        if name != self._tip_item:
+            self._render_tip(name)
+        self._place_tip(e.y_root)
+
+    def _grid_leave(self, _e=None):
+        self._set_grid_hover(None)
+        self._tip_leave()
+
+    def _grid_click(self, e):
+        i = self._grid_hit(e.x, e.y)
+        if i is not None:
+            if self._grid_user is None:
+                # 开局自动展开时点了图标：本英雄期间保持展开，方便接着挑（不然收藏第一件后图标墙就收起来了）
+                self._grid_user = True
+            self._toggle_watch_name(self._grid_tiles[i]["name"])
+        return "break"
+
+    def _grid_wheel(self, e):
+        """图标墙上滚滚轮：照常滚动整个面板（嵌在文字区里的画布默认不把滚轮交给文字区）。"""
+        self.txt.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        return "break"
 
     # ---------------------------------------------------------------- 图标与数值卡片
     def _image(self, name: str, height: int):
@@ -1219,10 +1469,19 @@ class Floater:
         if not self._tip_item:
             return
         px, py = self.root.winfo_pointerxy()
+        name = None
+        cv = self.grid_cv
+        if self.panel_open and cv is not None and cv.winfo_exists() and cv.winfo_ismapped():
+            gx, gy = px - cv.winfo_rootx(), py - cv.winfo_rooty()
+            if 0 <= gx < cv.winfo_width() and 0 <= gy < cv.winfo_height():
+                i = self._grid_hit(gx, gy)
+                self._set_grid_hover(i)
+                name = self._grid_tiles[i]["name"] if i is not None else None
         t = self.txt
         x, y = px - t.winfo_rootx(), py - t.winfo_rooty()
         inside = 0 <= x < t.winfo_width() and 0 <= y < t.winfo_height()
-        name = self._item_at(x, y) if inside and self.panel_open else None
+        if name is None:
+            name = self._item_at(x, y) if inside and self.panel_open else None
         if not name:
             self._hide_tip()
         elif name != self._tip_item:
@@ -1277,7 +1536,7 @@ class Floater:
         if line:
             t.insert("end", "\n" + line, ("t_pick", "t_gap"))
         if getattr(self.app, "watchlist", None) is not None:
-            t.insert("end", "\n右键物品名：加入 / 取消关注", ("t_hint", "t_gap"))
+            t.insert("end", "\n左键商店选装里的图标、右键物品名：加入 / 取消收藏", ("t_hint", "t_gap"))
         t.configure(state="disabled")
         self._tip_item = name
         self._fit_tip()
@@ -1470,7 +1729,10 @@ class Floater:
         self.root.after(60, self._poll_keys)
 
     def _toggle_watch_at(self, event):
-        name = self._item_at(event.x, event.y)
+        self._toggle_watch_name(self._item_at(event.x, event.y))
+
+    def _toggle_watch_name(self, name: str | None):
+        """加入 / 取消收藏（关注）。和详情页共用 app.toggle_watch：关注区、商店里的金框跟着刷新。"""
         fn = getattr(self.app, "toggle_watch", None)
         if name and fn and fn(name) is not None:
             self.refresh(force=True)
@@ -1535,6 +1797,9 @@ class Floater:
     def refresh(self, force: bool = False):
         adv = self.app.advice()
         self._hero_npc = (adv.get("hero") or {}).get("npc")
+        if self._hero_npc != self._grid_hero:  # 换了英雄：图标墙重新按开局规则自动展开 / 收起
+            self._grid_hero = self._hero_npc
+            self._grid_user = None
         if self.shop is not None:
             self.shop.update(adv)
             if self._marks_state and self._marks_state[1]:

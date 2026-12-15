@@ -280,7 +280,8 @@ def _analyze_static(cat_id: int, hero_id: str, owned_key: tuple, watch_key: tupl
     base_targets = [t for t in base_targets if owned[t] == 0]
     watched = [t for t in watch_key if owned[t] == 0]
     watch_set = set(watch_key)
-    pool_owned = [{"name": t, "cn": cat.cn(t)} for t in pool_antiques if owned[t] > 0]
+    pool_owned = [{"name": t, "cn": cat.cn(t), "price": cat.price(t), "owned": True, "watched": t in watch_set,
+                   "pick": pick(t)} for t in pool_antiques if owned[t] > 0]
 
     # 相关物品：目标（含关注的物品）本身 + 它们配方树里的中间件
     relevant: set[str] = set()

@@ -586,5 +586,241 @@ class AdjustPanelTest(unittest.TestCase):
         self.assertFalse(ex & ov.WS_EX_LAYERED)  # 角标：普通窗口，完全不透明
 
 
+class ShopGridTest(unittest.TestCase):
+    """「商店选装」图标墙的数据（纯函数）：分组、按通关局选取率排序、角标文字、开局判定。"""
+
+    def adv(self):
+        def p(name, cn, price, pct, **kw):
+            return dict({"name": name, "cn": cn, "price": price, "watched": False,
+                         "pick": None if pct is None else {"win_pct": pct, "scope": "hero"}}, **kw)
+
+        return {
+            "hero": {"npc": "npc_x", "cn": "测试", "known_pool": True},
+            "pool_antiques": [p("item_a1", "古一", 3000, 4.5), p("item_a2", "古二", 5000, 41, watched=True),
+                              p("item_a3", "古三", 6000, 4.5)],
+            "pool_owned": [p("item_a4", "古四", 2000, 12, owned=True)],
+            "pool_items": [p("item_i1", "成一", 1000, 0), p("item_i2", "成二", 2000, None, owned=True),
+                           p("item_i3", "成三", 3000, 20)],
+        }
+
+    def test_groups_sorted_by_pick_rate_then_price(self):
+        g = floater.shop_grid(self.adv())
+        self.assertEqual([x["title"] for x in g["groups"]], ["专属古董", "常规成品"])
+        anti, items = (grp["tiles"] for grp in g["groups"])
+        # 41% > 12% > 4.5%（同分时贵的在前：古三 6000 > 古一 3000）
+        self.assertEqual([t["name"] for t in anti], ["item_a2", "item_a4", "item_a3", "item_a1"])
+        self.assertEqual([t["name"] for t in items], ["item_i3", "item_i2", "item_i1"])
+        self.assertTrue(anti[1]["owned"])  # 已经拥有的古董也在图标墙里
+        self.assertTrue(items[1]["owned"])
+        self.assertEqual(g["watched"], 1)
+
+    def test_pick_badge_text(self):
+        g = floater.shop_grid(self.adv())
+        tiles = {t["name"]: t for grp in g["groups"] for t in grp["tiles"]}
+        self.assertEqual((tiles["item_a2"]["pct_text"], tiles["item_a2"]["hot"]), ("41%", True))
+        self.assertEqual((tiles["item_i3"]["pct_text"], tiles["item_i3"]["hot"]), ("20%", True))
+        self.assertEqual((tiles["item_a4"]["pct_text"], tiles["item_a4"]["hot"]), ("12%", False))
+        self.assertEqual(tiles["item_a1"]["pct_text"], "4.5%")
+        self.assertEqual(tiles["item_i1"]["pct_text"], "")  # 0%：不叠字
+        self.assertEqual(tiles["item_i2"]["pct_text"], "")  # 没有数据：不叠字
+        self.assertEqual(floater.pct_text(3.0), "3%")
+        self.assertEqual(floater.pct_text(0.7), "0.7%")
+
+    def test_no_hero_or_pool(self):
+        self.assertIsNone(floater.shop_grid({"hero": None}))
+        self.assertIsNone(floater.shop_grid({"hero": {"known_pool": False}}))
+        self.assertIsNone(floater.shop_grid({"hero": {"known_pool": True}}))
+
+    def test_grid_columns(self):
+        m = floater.metrics(1.0, 1.0)
+        avail = m["panel_w"] - 4 - 22 - 1
+        self.assertIn(floater.grid_columns(avail, m["tile_w"], m["tile_gap"]), (6, 7))
+        self.assertEqual(floater.grid_columns(10, 58, 5), 1)
+
+    def test_compose_opening_flag(self):
+        cat = advisor.Catalog(GAMEDATA, TUJIAN)
+        a = advisor.analyze(cat, state(hero="npc_dota_hero_x", gold=600))
+        a["status"] = {"mode": "gsi", "connected": True, "notes": []}
+        v = compose(a)
+        self.assertTrue(v["opening"])
+        self.assertEqual([g["title"] for g in v["grid"]["groups"]], ["专属古董", "常规成品"])
+        self.assertIn("商店选装", text_of(v["lines"])[-1])
+        a2 = advisor.analyze(cat, state(hero="npc_dota_hero_x", gold=600), watch=["item_d"])
+        a2["status"] = a["status"]
+        self.assertFalse(compose(a2)["opening"])  # 关注了东西：不算开局
+        a3 = advisor.analyze(cat, state("item_a", hero="npc_dota_hero_x", gold=600))
+        a3["status"] = a["status"]
+        self.assertFalse(compose(a3)["opening"])  # 有能推进的路线
+        a4 = advisor.analyze(cat, state(hero=None))
+        a4["status"] = a["status"]
+        self.assertIsNone(compose(a4)["grid"])
+
+
+class _GridApp(_FakeApp):
+    """能切换关注、能换英雄、能给物品加选取率的假 App。"""
+
+    def __init__(self, scale=1.0, items=(), watch=()):
+        super().__init__(scale)
+        self.items = list(items)
+        self.watch = list(watch)
+        self.hero = "npc_dota_hero_x"
+        self.toggled = []
+
+    def advice(self):
+        a = advisor.analyze(self.cat, state(*self.items, hero=self.hero, gold=600), watch=list(self.watch))
+        a["status"] = {"mode": "gsi", "connected": True, "notes": []}
+        rates = {"item_d": 41.0, "item_apex": 7.5, "item_c": 3.0}
+        for key in ("pool_antiques", "pool_owned", "pool_items"):
+            a[key] = [dict(p, pick={"win_pct": rates.get(p["name"], 0), "scope": "hero"}) for p in a.get(key) or []]
+        return a
+
+    def toggle_watch(self, item):
+        self.toggled.append(item)
+        if item in self.watch:
+            self.watch.remove(item)
+            return False
+        self.watch.append(item)
+        return True
+
+
+class ShopGridPanelTest(unittest.TestCase):
+    """悬浮面板里的图标墙：开局自动展开、有关注时默认收起、手动切换并记住、换英雄重置、点图标收藏、缩放重算。"""
+
+    def make(self, **kw):
+        import tkinter as tk
+        app = _GridApp(**kw)
+        try:
+            fl = floater.Floater(app, open_details=lambda: None, cfg=app.cfg, use_hotkeys=False, log=lambda *a: None)
+        except tk.TclError as e:
+            self.skipTest(f"没有可用的 Tk 显示：{e}")
+        self.addCleanup(fl.root.destroy)
+        fl.refresh(force=True)
+        fl.toggle()
+        fl.root.update()
+        return app, fl
+
+    def tile(self, fl, name):
+        return next(t for t in fl._grid_tiles if t["name"] == name)
+
+    def click(self, fl, name):
+        x0, y0, x1, y1 = self.tile(fl, name)["rect"]
+        fl.grid_cv.event_generate("<ButtonRelease-1>", x=(x0 + x1) // 2, y=(y0 + y1) // 2)
+        fl.root.update()
+
+    def test_opening_auto_expands(self):
+        app, fl = self.make()
+        self.assertTrue(fl.grid_open())
+        self.assertIsNotNone(fl.grid_cv)
+        self.assertTrue(fl.grid_cv.winfo_ismapped())
+        # 组内按选取率降序：丁古董 41% 在 极 7.5% 前面
+        self.assertEqual([t["name"] for t in fl._grid_tiles], ["item_d", "item_apex", "item_c"])
+        self.assertEqual(self.tile(fl, "item_d")["pct_text"], "41%")
+        self.assertIn("▾ 商店选装", fl.txt.get("1.0", "end"))
+        # 图标墙不撑破面板：画布宽度在文字区里面
+        self.assertLessEqual(int(fl.grid_cv.cget("width")), fl.txt.winfo_width())
+
+    def test_watched_starts_folded_and_toggles(self):
+        app, fl = self.make(watch=["item_d"])
+        self.assertFalse(fl.grid_open())
+        self.assertIsNone(fl.grid_cv)
+        text = fl.txt.get("1.0", "end")
+        self.assertIn("▸ 商店选装", text)
+        self.assertIn("已收藏 1", text)
+        h0 = fl._panel_h
+        fl.toggle_grid()  # 点折叠头
+        fl.root.update()
+        self.assertTrue(fl.grid_open())
+        self.assertTrue(fl.grid_cv.winfo_ismapped())
+        self.assertGreater(fl._panel_h, h0)
+        fl.refresh(force=True)  # 刷新后仍记得手动选择
+        self.assertTrue(fl.grid_open())
+        fl.toggle_grid()
+        self.assertFalse(fl.grid_open())
+        fl.refresh(force=True)
+        self.assertFalse(fl.grid_open())
+
+    def test_head_click_toggles(self):
+        app, fl = self.make(watch=["item_d"])
+        idx = fl.txt.search("商店选装", "1.0")
+        x, y, w, h = fl.txt.bbox(idx)
+        fl.txt.event_generate("<Motion>", x=x + 2, y=y + h // 2)  # Text 的标签绑定按鼠标所在的 current 位置分发
+        fl.txt.event_generate("<ButtonRelease-1>", x=x + 2, y=y + h // 2)
+        fl.root.update()
+        self.assertTrue(fl.grid_open())
+
+    def test_new_hero_resets_fold_state(self):
+        app, fl = self.make(watch=["item_d"])
+        fl.toggle_grid(True)
+        app.hero = None
+        fl.refresh(force=True)
+        self.assertIsNone(fl._grid_user)
+        app.hero, app.watch = "npc_dota_hero_x", []  # 换回一个没关注的英雄：重新自动展开
+        fl.refresh(force=True)
+        self.assertTrue(fl.grid_open())
+        app.watch = ["item_d"]
+        fl.refresh(force=True)
+        self.assertFalse(fl.grid_open())  # 没手动点过：有关注时默认收起
+
+    def test_click_tile_toggles_watch_and_marks(self):
+        app, fl = self.make()
+        self.click(fl, "item_d")
+        self.assertEqual(app.toggled, ["item_d"])
+        self.assertTrue(fl.grid_open())  # 开局点了图标：保持展开，接着挑
+        t = self.tile(fl, "item_d")
+        self.assertTrue(t["watched"])
+        self.assertEqual(fl.grid_cv.itemcget(t["border"], "outline"), floater.C["gold"])
+        self.assertEqual(float(fl.grid_cv.itemcget(t["border"], "width")), max(2, fl.px(2)))
+        stars = [i for i in fl.grid_cv.find_all() if fl.grid_cv.type(i) == "text"
+                 and fl.grid_cv.itemcget(i, "text") == "★"]
+        self.assertEqual(len(stars), 1)
+        self.assertIn("关注", fl.txt.get("1.0", "end"))  # 「关注」区立刻出现
+        self.click(fl, "item_d")  # 再点一次：取消
+        self.assertEqual(app.toggled, ["item_d", "item_d"])
+        self.assertFalse(self.tile(fl, "item_d")["watched"])
+        self.assertNotEqual(fl.grid_cv.itemcget(self.tile(fl, "item_d")["border"], "outline"), floater.C["gold"])
+
+    def test_owned_mark(self):
+        app, fl = self.make(items=["item_d"])  # 丁古董已经做好了
+        fl.toggle_grid(True)
+        fl.root.update()
+        t = self.tile(fl, "item_d")
+        self.assertTrue(t["owned"])
+        self.assertEqual(fl.grid_cv.itemcget(t["border"], "outline"), floater.C["ok"])
+        checks = [i for i in fl.grid_cv.find_all() if fl.grid_cv.type(i) == "text"
+                  and fl.grid_cv.itemcget(i, "text") == "✓"]
+        self.assertEqual(len(checks), 1)
+
+    def test_hover_shows_tip_and_brightens(self):
+        app, fl = self.make()
+        t = self.tile(fl, "item_apex")
+        x0, y0, x1, y1 = t["rect"]
+        cv = fl.grid_cv
+        cv.event_generate("<Motion>", x=(x0 + x1) // 2, y=(y0 + y1) // 2, rootx=cv.winfo_rootx() + x0 + 3,
+                          rooty=cv.winfo_rooty() + y0 + 3)
+        fl.root.update()
+        self.assertEqual(fl._tip_item, "item_apex")
+        self.assertTrue(fl.tip.winfo_viewable())
+        self.assertEqual(cv.itemcget(t["border"], "outline"), floater.TILE_HOVER["antique"])
+        cv.event_generate("<Leave>")
+        self.assertEqual(cv.itemcget(t["border"], "outline"), t["color"])
+        self.assertIsNotNone(fl._tip_hide_job)  # 移开后卡片稍后收起
+        fl.root.after_cancel(fl._tip_hide_job)
+        fl._hide_tip()
+
+    def test_scale_rebuilds_grid_and_icon_cache(self):
+        app, fl = self.make()
+        for s in (1.0, 1.5, 0.8):
+            fl.set_scale(s)
+            fl.root.update()
+            m = floater.metrics(fl.dpi_scale, s)
+            x0, y0, x1, y1 = fl._grid_tiles[0]["rect"]
+            self.assertEqual((x1 - x0, y1 - y0), (m["tile_w"], m["tile_h"]), s)
+            self.assertIn(m["tile_h"], app.icons.heights)  # 图标按新高度重新生成
+            self.assertIn(("item_d", floater.TILE_H), fl._images)
+            self.assertLessEqual(int(fl.grid_cv.cget("width")), fl.txt.winfo_width())
+            cols = floater.grid_columns(fl._grid_avail(), m["tile_w"], m["tile_gap"])
+            self.assertGreaterEqual(cols, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
