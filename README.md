@@ -84,6 +84,7 @@
 
 | 快捷键 | 作用 |
 | --- | --- |
+| `Ctrl+Alt+F8` | 神秘洗牌：手动启动 / 停止追踪，或关闭已弹出的 4×6 棋盘 |
 | `Ctrl+Alt+F9` | 展开 / 收起面板（隐藏时按它会显示出来并展开） |
 | `Ctrl+Alt+F10` | 隐藏 / 显示整个悬浮窗 |
 | `Ctrl+Alt+F11` | 面板鼠标穿透 开 / 关 |
@@ -91,7 +92,7 @@
 被其他程序占用的组合会注册失败，面板顶部和详情页的「悬浮窗设置」里会提示。可以在 `data/config.json` 里加一段换掉（写法如 `ctrl+alt+f9`、`ctrl+shift+k`，必须带修饰键），改完重启助手：
 
 ```json
-"hotkeys": {"toggle": "ctrl+alt+f9", "hide": "ctrl+alt+f10", "click_through": "ctrl+alt+f11"}
+"hotkeys": {"toggle": "ctrl+alt+f9", "hide": "ctrl+alt+f10", "click_through": "ctrl+alt+f11", "shuffle": "ctrl+alt+f8"}
 ```
 
 ### 只在游戏里显示
@@ -347,8 +348,9 @@ midway/
   metastats.py      选取率参考数据（meta_stats.json）的读取、校验、查询和每日热更新，以及生成用的汇总函数
   meta_stats.json   选取率参考数据（随程序发布的内置版；热更新下载的在 data/meta_stats.json）
   shopscan.py       商店读屏：认商品图标、找配件行、决定给哪些东西画框；认纪念品选项、决定角标写什么摆在哪（纯计算，可以拿图片测）
-  screencap.py      截取屏幕上的一块画面（GDI）、游戏客户区、截图范围裁剪
+  screencap.py      截取屏幕上的一块画面（GDI）、游戏客户区、截图范围裁剪与缩放采帧
   shopwatch.py      读屏的后台线程：Dota 2 在前台时定时截图、认商店和纪念品选项，交给悬浮窗画框、摆角标
+  shuffle.py        「神秘洗牌」纯视觉追踪器：亮牌画面自动检测、4×6 透视拟合、24 格分类与 7 轮洗牌置换求解
   diagnose.py       收不到游戏数据时查原因（游戏进程的启动参数、安装目录、启动时间）
   runlog.py         运行日志 logs/helper.log
   console.py        命令行窗口：无控制台运行、挂到启动它的终端、隐藏独占的窗口、启动失败对话框

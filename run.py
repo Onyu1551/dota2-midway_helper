@@ -23,7 +23,7 @@ import time
 import traceback
 
 from midway import (__version__, advisor, config, console, diagnose, gamedata, gsi, metastats, overlay, paths, runlog,
-                    server, shopwatch, tujian)
+                    server, shopwatch, shuffle, tujian)
 from midway.icons import IconStore
 from midway.progress import Progress
 from midway.watchlist import Watchlist
@@ -52,15 +52,22 @@ def run_floater(app: server.App, url: str, cfg: dict) -> bool:
         app.shop_watch = shopwatch.ShopWatcher(app.cat, app.icons, log=print)
         # 选纪念品时读屏确认没有「新」感叹号的纪念品，记进「收集所有纪念品」的成就记录
         app.shop_watch.souvenir_sink = app.note_souvenirs
+    if overlay.IS_WIN:
+        # 神秘洗牌纯视觉追踪：亮牌期识别 24 格奖励并追踪 7 轮洗牌，结束后弹出独立置顶 4×6 迷你棋盘
+        app.shuffle_watch = shuffle.ShuffleWatcher(log=print)
     try:
         fl = floater.Floater(app, open_details=lambda: overlay.open_window(url), cfg=cfg, save_cfg=config.save)
     except tkinter.TclError as e:
         print(f"[提示] 无法创建悬浮图标（{e}），改用网页小窗。")
         app.shop_watch = None
+        app.shuffle_watch = None
         return False
     if app.shop_watch is not None:
         app.shop_watch.start()
         print("商店画框已打开：打开游戏商店时，关注的物品画金框，它们还缺的配件画青框（详情页的设置里可以关）。")
+    if app.shuffle_watch is not None:
+        app.shuffle_watch.start()
+        print("神秘洗牌追踪已就绪：进入洗牌亮牌自动追踪（详情页设置里可关），也可按快捷键或点面板「洗牌追踪」手动启动。")
     signal.signal(signal.SIGINT, lambda *_: fl.request_stop())
     print("悬浮图标已显示在屏幕右侧：点一下展开建议，拖动可以换位置，面板上的「退出」关闭助手。")
     if fl.hk:

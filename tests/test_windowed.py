@@ -193,13 +193,15 @@ class ResolutionTest(unittest.TestCase):
         self.assertTrue(near(offers[2].rect, where["item_fc"], tol=4))
 
     def test_frame_lines_scale_with_icons(self):
-        for H, t_max in ((720, 3), (900, 4)):
-            h = shopscan.ROW_H * H / 1080
+        for H, t_max in ((720, 3), (900, 3), (1080, 3), (1440, 4)):
+            h = shopscan.FINAL_H * H / 1080
             X, Y, Wd, Hd, t, o = shopscan.frame_geometry((500, 300, h * 88 / 64, h), "watch")
-            self.assertLessEqual(t, t_max)  # 小窗口里框线不会太粗
-            self.assertGreaterEqual(500 - X - t - 2 * o, 3)  # 框和图标之间留着缝，不挡图标
-        h = shopscan.ROW_H * 2160 / 1080
-        self.assertGreaterEqual(shopscan.frame_geometry((0, 0, h * 88 / 64, h), "part")[4], 6)  # 4K 依然清楚
+            pad = 500 - X
+            self.assertLessEqual(t, t_max, H)  # 紧凑线宽，不会太粗
+            self.assertGreaterEqual(pad - t - 2 * o, 1, H)  # 框在图标外面留缝，不挡图标
+            self.assertLess(pad, 10.0 * H / 1080, H)  # 外扩不越过上方锁定按钮空隙
+        h = shopscan.FINAL_H * 2160 / 1080
+        self.assertGreaterEqual(shopscan.frame_geometry((0, 0, h * 88 / 64, h), "part")[4], 4)  # 4K 依然清楚
 
     def test_frame_probe_uses_screen_coords_of_offset_window(self):
         rect = (-1500 + 400.0, 200 + 300.0, 60.0, 44.0)  # 已经加上窗口位置的屏幕坐标

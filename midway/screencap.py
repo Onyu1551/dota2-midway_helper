@@ -15,6 +15,7 @@ from .shopscan import Image
 
 IS_WIN = sys.platform == "win32"
 SRCCOPY = 0x00CC0020
+HALFTONE = 4
 MIN_W, MIN_H = 640, 360  # 游戏画面比这还小时商店图标太小，不读屏
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 BI_RGB, DIB_RGB_COLORS = 0, 0
@@ -56,6 +57,13 @@ if IS_WIN:
     _gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                               wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
     _gdi32.BitBlt.restype = wintypes.BOOL
+    _gdi32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    _gdi32.SetStretchBltMode.restype = ctypes.c_int
+    _gdi32.SetBrushOrgEx.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.POINTER(wintypes.POINT)]
+    _gdi32.SetBrushOrgEx.restype = wintypes.BOOL
+    _gdi32.StretchBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    _gdi32.StretchBlt.restype = wintypes.BOOL
     _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     _gdi32.DeleteObject.restype = wintypes.BOOL
     _gdi32.DeleteDC.argtypes = [wintypes.HDC]
@@ -159,3 +167,105 @@ def window_grabber(rect: tuple[int, int, int, int], screen: tuple | None = None,
         return grab_fn(sx, sy, cw, ch, ox=ox, oy=oy)
 
     return g
+
+
+def aspect_crop(rect: tuple[int, int, int, int], target_w: int = 426, target_h: int = 240
+                ) -> tuple[int, int, int, int, int, int]:
+    """把任意宽高比的游戏客户区映射到低分辨率 RGB 采样规格：(源 x, 源 y, 源宽, 源高, 目标宽, 目标高)。
+
+    Dota 2 镜头采用垂直 FOV 固定（Hor+）：
+      - 16:9 标准屏：直接整幅缩放到 target_w × target_h（426×240）；
+      - 带鱼屏（21:9 / 32:9）：只裁取居中的 16:9 区域再缩放到 426×240，保持箱子像素比例一致；
+      - 偏窄屏（16:10 / 4:3）：保留全宽，按目标高度等比算目标宽度（纯 H 相对坐标同样适配）。
+    """
+    rx, ry, rw, rh = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+    if rw <= 0 or rh <= 0 or target_w <= 0 or target_h <= 0:
+        return rx, ry, max(0, rw), max(0, rh), 0, 0
+    want_ratio = target_w / target_h
+    ratio = rw / rh
+    if ratio > want_ratio + 0.05:
+        cw = max(1, min(rw, int(round(rh * want_ratio))))
+        return rx + (rw - cw) // 2, ry, cw, rh, target_w, target_h
+    if ratio < want_ratio - 0.05:
+        dw = max(160, min(target_w, int(round(target_h * ratio))))
+        return rx, ry, rw, rh, dw, target_h
+    return rx, ry, rw, rh, target_w, target_h
+
+
+class ScaledGrabber:
+    """复用单个内存 DC 和 DIBSection 的高速缩放截屏器（Windows GDI StretchBlt + HALFTONE）。
+
+    专供「神秘洗牌」15~30 FPS 连续采样使用，避免高频创建/销毁 GDI 对象；输出紧致 RGB24 字节串。
+    非 Windows 平台安全返回 None。
+    """
+
+    def __init__(self) -> None:
+        self._mem = None
+        self._bmp = None
+        self._old = None
+        self._bits = None
+        self._size: tuple[int, int] | None = None
+
+    def _ensure(self, screen, dw: int, dh: int) -> bool:
+        if not IS_WIN or dw <= 0 or dh <= 0:
+            return False
+        if self._size == (dw, dh) and self._mem and self._bmp and self._bits:
+            return True
+        self.close()
+        mem = _gdi32.CreateCompatibleDC(screen)
+        if not mem:
+            return False
+        bmi = _BITMAPINFO()
+        hdr = bmi.bmiHeader
+        hdr.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        hdr.biWidth, hdr.biHeight = dw, -dh
+        hdr.biPlanes, hdr.biBitCount, hdr.biCompression = 1, 32, BI_RGB
+        bits = ctypes.c_void_p()
+        bmp = _gdi32.CreateDIBSection(screen, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
+        if not bmp or not bits.value:
+            _gdi32.DeleteDC(mem)
+            return False
+        old = _gdi32.SelectObject(mem, bmp)
+        _gdi32.SetStretchBltMode(mem, HALFTONE)
+        _gdi32.SetBrushOrgEx(mem, 0, 0, None)
+        self._mem, self._bmp, self._old, self._bits = mem, bmp, old, bits
+        self._size = (dw, dh)
+        return True
+
+    def grab_rgb(self, rect: tuple[int, int, int, int], target_w: int = 426, target_h: int = 240
+                 ) -> tuple[int, int, bytes] | None:
+        """截取游戏客户区 rect 并缩放到低分辨率 RGB24，返回 (w, h, rgb_bytes) 或 None。"""
+        if not IS_WIN or not usable(rect):
+            return None
+        sx, sy, sw, sh, dw, dh = aspect_crop(rect, target_w, target_h)
+        if dw <= 0 or dh <= 0:
+            return None
+        # 每次按需获取并立即归还屏幕 DC，避免长驻桌面 DC 句柄在分辨率切换 / 锁屏后失效
+        screen = _user32.GetDC(None)
+        if not screen:
+            return None
+        try:
+            if not self._ensure(screen, dw, dh):
+                return None
+            if not _gdi32.StretchBlt(self._mem, 0, 0, dw, dh, screen, sx, sy, sw, sh, SRCCOPY):
+                return None
+            _gdi32.GdiFlush()
+            bgra = ctypes.string_at(self._bits.value, dw * dh * 4)
+        finally:
+            _user32.ReleaseDC(None, screen)
+        rgb = bytearray(dw * dh * 3)
+        rgb[0::3] = bgra[2::4]
+        rgb[1::3] = bgra[1::4]
+        rgb[2::3] = bgra[0::4]
+        return dw, dh, bytes(rgb)
+
+    def close(self) -> None:
+        if IS_WIN:
+            if self._mem and self._old:
+                _gdi32.SelectObject(self._mem, self._old)
+            if self._bmp:
+                _gdi32.DeleteObject(self._bmp)
+            if self._mem:
+                _gdi32.DeleteDC(self._mem)
+        self._mem = self._bmp = self._old = self._bits = None
+        self._size = None

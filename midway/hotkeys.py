@@ -14,8 +14,10 @@ import threading
 IS_WIN = sys.platform == "win32"
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
 WM_HOTKEY, WM_QUIT, WM_USER, PM_NOREMOVE = 0x0312, 0x0012, 0x0400, 0
-DEFAULTS = {"toggle": "ctrl+alt+f9", "hide": "ctrl+alt+f10", "click_through": "ctrl+alt+f11"}
-LABELS = {"toggle": "展开/收起面板", "hide": "隐藏/显示悬浮窗", "click_through": "面板鼠标穿透"}
+DEFAULTS = {"toggle": "ctrl+alt+f9", "hide": "ctrl+alt+f10", "click_through": "ctrl+alt+f11",
+            "shuffle": "ctrl+alt+f8"}
+LABELS = {"toggle": "展开/收起面板", "hide": "隐藏/显示悬浮窗", "click_through": "面板鼠标穿透",
+          "shuffle": "神秘洗牌追踪 / 棋盘"}
 
 if IS_WIN:
     import ctypes

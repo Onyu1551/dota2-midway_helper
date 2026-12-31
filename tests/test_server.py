@@ -378,11 +378,13 @@ class WatchSettingsServerTest(unittest.TestCase):
 
     def test_settings_endpoint(self):
         _, body = post(self.base + "/api/settings", {"only_with_dota": True})
-        # 商店画框、纪念品选取率角标、商店装备选取率角标默认打开；测试里没有读屏线程，所以标为不可用（详情页不显示这几个开关）
+        # 商店画框、纪念品选取率角标、商店装备选取率角标、神秘洗牌自动追踪默认打开；
+        # 测试里没有读屏线程，所以可用标志为 False（详情页不显示这几个开关）
         self.assertEqual(body["settings"], {"only_with_dota": True, "click_through": False,
                                             "shop_marks": True, "souvenir_hints": True, "shop_pick_hints": True,
+                                            "shuffle_auto": True,
                                             "float_scale": 1.0, "float_opacity": 1.0,
-                                            "shop_marks_available": False})
+                                            "shop_marks_available": False, "shuffle_available": False})
         self.assertEqual(self.cfg["floater"], {"x": 1, "only_with_dota": True})  # 其他字段保留
         self.assertTrue(self.saved[-1]["floater"]["only_with_dota"])
         self.assertTrue(self.advice()["settings"]["only_with_dota"])
@@ -404,8 +406,12 @@ class WatchSettingsServerTest(unittest.TestCase):
         _, body = post(self.base + "/api/settings", {"shop_marks": True})
         self.assertTrue(body["settings"]["shop_marks"])
         self.assertFalse(body["settings"]["shop_pick_hints"])
+        # 神秘洗牌自动追踪：独立开关，互不影响
+        _, body = post(self.base + "/api/settings", {"shuffle_auto": False})
+        self.assertFalse(body["settings"]["shuffle_auto"])
+        self.assertFalse(self.cfg["floater"]["shuffle_auto"])
         post(self.base + "/api/settings", {"only_with_dota": False, "shop_marks": True, "souvenir_hints": True,
-                                           "shop_pick_hints": True})
+                                           "shop_pick_hints": True, "shuffle_auto": True})
 
     def test_float_scale_setting(self):
         self.assertEqual(self.advice()["settings"]["float_scale"], 1.0)

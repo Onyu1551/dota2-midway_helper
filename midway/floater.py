@@ -17,7 +17,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from . import config, hotkeys, itemsearch, overlay, screencap, shopscan
+from . import config, hotkeys, itemsearch, overlay, screencap, shopscan, shuffle
 from .itemstats import VAL_CLOSE, VAL_OPEN
 
 # 配色和详情页（web/style.css）一致：黑曜石底 + 暖香槟金 + 翡翠绿 + 秘法紫 + 冰蓝
@@ -61,6 +61,16 @@ TILE_TAG_BG = "#05070a"  # 角标底色（星标、✓、选取率）
 TILE_PCT_FG = "#cfe0f2"
 # 图标墙顶部的搜索栏：比正文更深的输入框底色，平时冷灰细边，输入时暗金边
 SEARCH_BG = "#0a0d14"
+# 「神秘洗牌」独立置顶 4×6 迷你棋盘的逻辑尺寸和配色（高对比度，开箱时扫一眼就能定位红心与属性书）
+SHUFFLE_CELL_W, SHUFFLE_CELL_H, SHUFFLE_GAP, SHUFFLE_PAD = 58, 46, 4, 8
+SHUFFLE_STYLE = {
+    "HRT": {"bg": "#3b131b", "line": "#ff5c72", "hi": "#ff8da1", "fg": "#ffdce2", "icon": "#ff5c72"},
+    "TOM": {"bg": "#122645", "line": "#4da6ff", "hi": "#82c8ff", "fg": "#d8eeff", "icon": "#5eb8ff"},
+    "BIG": {"bg": "#261f10", "line": "#b89038", "hi": "#dfba5c", "fg": "#f5d87e", "icon": "#f0c453"},
+    "SML": {"bg": "#141925", "line": "#2e374b", "hi": "#506080", "fg": "#96a2b8", "icon": "#b0934f"},
+}
+SHUFFLE_DIM = {"bg": "#0f121a", "line": "#1f2533", "hi": "#30384b", "fg": "#495266", "icon": "#454c5d"}
+SHUFFLE_OPENED = {"bg": "#0a0d13", "line": "#1e2736", "hi": "#34445c", "fg": "#485266", "check": "#4fd198"}
 FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
 # 标题里不含「迷乱奇境助手」，避免网页详情窗的「置顶」按钮把悬浮图标也一起改掉
 WINDOW_NAME = "MidwayHelperFloat"
@@ -547,8 +557,8 @@ class ShopMarks:
                 overlay.keep_topmost(overlay.root_hwnd(w["top"]))
 
     def _place(self, w: dict, m) -> None:
-        # 大小、线宽、和图标之间的缝都按图标大小算（shopscan.frame_geometry）：4K 下彩色线约 8 像素，
-        # 两边各描一道深色边，亮背景上也看得清；金框（关注的物品）比青框粗一点
+        # 大小、线宽、和图标之间的缝都按图标大小算（shopscan.frame_geometry）：贴近图标外缘，
+        # 不挡商品上方的锁定按钮，两边各描 1 像素深色边；金框（关注的物品）比青框粗 1 像素
         X, Y, W, H, t, o = shopscan.frame_geometry(m.rect, m.kind)
         geo = (W, H, X, Y)
         color = MARK_COLOR.get(m.kind, C["info"])
@@ -751,6 +761,383 @@ class GoldSlider:
         return "break"
 
 
+class ShuffleBoard:
+    """「神秘洗牌」独立置顶 4×6 迷你棋盘浮窗。
+
+    窗口在 Floater 初始化时预先建好、默认隐藏（不在游戏里临时新建 Toplevel，不抢焦点、不进任务栏），
+    不随开箱时英雄移动而漂移；拖动标题栏可挪到屏幕任意位置并记住坐标。
+    功能：
+      - 清晰区分 4 类奖励：♥红心 / 蓝书属性书 / 500 大金币 / 150 小金币（全部自绘矢量+BMP字符，兼容 Tk 8.6）；
+      - 一键「只看重点」高亮红心 + 属性书、压暗金币；
+      - 左键点击任意格标记 / 取消「已开箱」，实时显示 已开 N/3 与剩余奖励计数；
+      - 随悬浮窗的缩放倍率、不透明度和「切出游戏隐藏 / 快捷键隐藏」同步。
+    """
+
+    def __init__(self, fl: Floater):
+        self.fl = fl
+        self.board: tuple[str, ...] | None = None
+        self.partial = False
+        self.opened: set[int] = set()
+        self.focus_high = False
+        self.open = False
+        self.hwnd: int | None = None
+        self._pos: tuple[int, int] | None = None
+        self._drag: list | None = None
+        self._hover: int | None = None
+        self._cells: list[dict] = []
+        self._build()
+
+    def _build(self):
+        fl = self.fl
+        top = self.top = tk.Toplevel(fl.root)
+        top.withdraw()
+        top.title(WINDOW_NAME)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.configure(bg=C["edge"])
+        frame = tk.Frame(top, bg=C["tip_line"])
+        frame.pack(fill="both", expand=True, padx=1, pady=1)
+        inner = tk.Frame(frame, bg=C["bg"])
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        bar = self.bar = tk.Frame(inner, bg=C["head"], cursor="fleur")
+        bar.pack(fill="x")
+        tk.Frame(inner, bg=C["head_line"], height=1).pack(fill="x")
+        head = self.head = tk.Frame(bar, bg=C["head"], cursor="fleur")
+        head.pack(fill="x")
+        self.l_title = tk.Label(head, text="神秘洗牌 4×6", font=fl.f_bold, fg=C["note_fg"], bg=C["head"], anchor="w")
+        self.l_count = tk.Label(head, text="已开 0/3", font=fl.f_tiny, fg=C["dim"], bg=C["head"])
+        self.b_close = fl._make_btn(head, "×", self.close)
+        self.b_reset = fl._make_btn(head, "重置", self.reset_opened)
+        self.b_focus = fl._make_btn(head, "只看重点", self.toggle_focus)
+        for b in (self.b_close, self.b_reset, self.b_focus):
+            b.pack(side="right")
+        self.l_title.pack(side="left")
+        self.l_count.pack(side="left")
+        for w in (bar, head, self.l_title, self.l_count):
+            w.bind("<ButtonPress-1>", self._press)
+            w.bind("<B1-Motion>", self._motion)
+            w.bind("<ButtonRelease-1>", self._release)
+
+        self.cv = tk.Canvas(inner, bg=C["bg"], highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
+        self.cv.pack(fill="both", expand=True)
+        self.cv.bind("<Motion>", self._on_motion)
+        self.cv.bind("<Leave>", self._on_leave)
+        self.cv.bind("<ButtonRelease-1>", self._on_click)
+        self.cv.bind("<ButtonRelease-3>", self._on_click)
+
+        foot = self.foot = tk.Frame(inner, bg=C["adj_bg"])
+        foot.pack(fill="x")
+        self.l_foot = tk.Label(foot, text="", font=fl.f_tiny, fg=C["dim"], bg=C["adj_bg"], anchor="w")
+        self.l_foot.pack(fill="x")
+
+        for w in (bar, head, self.l_title, self.l_count, self.b_close, self.b_reset, self.b_focus,
+                  self.cv, foot, self.l_foot):
+            w.bind("<Control-MouseWheel>", fl._wheel_scale)
+
+        self._layout()
+        # 同 _build_tip：先在屏幕外初始化一次 HWND 和置顶样式，之后平时 withdraw
+        top.geometry("200x160+-32000+-32000")
+        top.deiconify()
+        top.update_idletasks()
+        self.hwnd = overlay.make_overlay_window(top)
+        self.apply_opacity()
+        top.withdraw()
+
+    def _grid_size(self) -> tuple[int, int]:
+        px = self.fl.px
+        cw, ch = px(SHUFFLE_CELL_W), px(SHUFFLE_CELL_H)
+        gap, pad = max(2, px(SHUFFLE_GAP)), px(SHUFFLE_PAD)
+        w = pad * 2 + shuffle.COLS * cw + (shuffle.COLS - 1) * gap
+        h = pad * 2 + shuffle.ROWS * ch + (shuffle.ROWS - 1) * gap
+        return w, h
+
+    def _layout(self):
+        px = self.fl.px
+        self.head.pack_configure(padx=px(8), pady=px(5))
+        self.l_count.pack_configure(padx=(px(6), 0))
+        for b in (self.b_close, self.b_reset, self.b_focus):
+            b.configure(padx=px(5), pady=px(1))
+            b.pack_configure(padx=(px(3), 0))
+        self.l_foot.pack_configure(padx=px(8), pady=px(4))
+        gw, gh = self._grid_size()
+        self.cv.configure(width=gw, height=gh)
+
+    def _window_size(self) -> tuple[int, int]:
+        gw, gh = self._grid_size()
+        self.top.update_idletasks()
+        head_h = max(self.fl.px(26), self.bar.winfo_reqheight() + 1)
+        foot_h = max(self.fl.px(20), self.foot.winfo_reqheight())
+        return gw + 4, head_h + gh + foot_h + 4
+
+    def _default_pos(self, w: int, h: int) -> tuple[int, int]:
+        fl = self.fl
+        f = fl.cfg.get("floater") or {}
+        sx, sy = f.get("shuffle_x"), f.get("shuffle_y")
+        if isinstance(sx, int) and isinstance(sy, int) and overlay.point_visible(sx + w // 2, sy + h // 2):
+            return self._clamp(sx, sy, w, h)
+        rect = fl._dota_rect()
+        margin = fl.px(18)
+        if rect and rect[2] > 0 and rect[3] > 0:
+            dx, dy, dw, dh = rect
+            # 停在游戏画面右上角，完全避开中央 4×6 场地、左侧计分板与底部技能栏
+            return self._clamp(dx + dw - w - margin, dy + max(fl.px(64), int(dh * 0.08)), w, h)
+        left, top, right, bottom = fl._area()
+        return self._clamp(right - w - margin, top + fl.px(64), w, h)
+
+    def _clamp(self, x: int, y: int, w: int, h: int) -> tuple[int, int]:
+        screen = (self.fl.root.winfo_screenwidth(), self.fl.root.winfo_screenheight())
+        left, top, right, bottom = overlay.work_area(x + w // 2, y + h // 2) or (0, 0, screen[0], screen[1])
+        return int(max(left, min(x, right - w))), int(max(top, min(y, bottom - h)))
+
+    def set_board(self, board, partial: bool = False, show: bool = True) -> None:
+        if not board or len(board) != shuffle.CELLS:
+            return
+        self.board = tuple(board)
+        self.partial = bool(partial)
+        self.opened.clear()
+        self._hover = None
+        self.redraw()
+        if show:
+            self.show()
+
+    def show(self) -> None:
+        if self.board is None:
+            return
+        self.open = True
+        self.redraw()
+        if self.fl._visible():
+            self._present()
+
+    def close(self) -> None:
+        self.open = False
+        self._hover = None
+        self.top.withdraw()
+        self.fl._sync_shuffle_bar()
+
+    def toggle(self) -> None:
+        if self.open:
+            self.close()
+        elif self.board is not None:
+            self.show()
+
+    def _present(self) -> None:
+        w, h = self._window_size()
+        if self._pos is None:
+            self._pos = self._default_pos(w, h)
+        else:
+            self._pos = self._clamp(self._pos[0], self._pos[1], w, h)
+        x, y = self._pos
+        self.top.geometry(f"{w}x{h}+{x}+{y}")
+        if not self.top.winfo_viewable():
+            self.top.update_idletasks()
+            self.top.deiconify()
+            self.top.update_idletasks()
+            self.hwnd = overlay.make_overlay_window(self.top)
+            self.apply_opacity()
+        else:
+            self.keep_on_top()
+        self.fl._sync_shuffle_bar()
+
+    def apply_visibility(self) -> None:
+        if not self.open or self.board is None:
+            return
+        if self.fl._visible():
+            self._present()
+        else:
+            self.top.withdraw()
+
+    def apply_scale(self) -> None:
+        self._layout()
+        if self.board is not None:
+            self.redraw()
+        if self.open and self.fl._visible():
+            self._present()
+
+    def apply_opacity(self) -> None:
+        if overlay.IS_WIN:
+            overlay.set_opacity(self.hwnd, self.fl.opacity)
+            return
+        try:
+            self.top.attributes("-alpha", self.fl.opacity)
+        except tk.TclError:
+            pass
+
+    def keep_on_top(self) -> None:
+        if self.open and self.fl._visible() and self.hwnd:
+            overlay.keep_topmost(self.hwnd)
+
+    def toggle_focus(self, on: bool | None = None) -> None:
+        self.focus_high = (not self.focus_high) if on is None else bool(on)
+        if self.focus_high:
+            self.fl._btn_on.add(self.b_focus)
+        else:
+            self.fl._btn_on.discard(self.b_focus)
+        self.fl._style_btn(self.b_focus)
+        if self.board is not None:
+            self.redraw()
+
+    def toggle_opened(self, idx: int) -> None:
+        if self.board is None or not (0 <= idx < shuffle.CELLS):
+            return
+        if idx in self.opened:
+            self.opened.remove(idx)
+        else:
+            self.opened.add(idx)
+        self.redraw()
+
+    def reset_opened(self) -> None:
+        if self.opened:
+            self.opened.clear()
+            self.redraw()
+
+    def redraw(self) -> None:
+        if self.board is None:
+            return
+        fl = self.fl
+        px = fl.px
+        cv = self.cv
+        cw, ch = px(SHUFFLE_CELL_W), px(SHUFFLE_CELL_H)
+        gap, pad = max(2, px(SHUFFLE_GAP)), px(SHUFFLE_PAD)
+        gw, gh = self._grid_size()
+        cv.configure(width=gw, height=gh)
+        cv.delete("all")
+        cells: list[dict] = []
+
+        for idx, kind in enumerate(self.board):
+            r, c = divmod(idx, shuffle.COLS)
+            x0 = pad + c * (cw + gap)
+            y0 = pad + r * (ch + gap)
+            x1, y1 = x0 + cw, y0 + ch
+            opened = idx in self.opened
+            high = kind in shuffle.HIGH_VALUE
+            dimmed = self.focus_high and not high
+
+            if opened:
+                st = SHUFFLE_OPENED
+                bw = max(1, px(1))
+            elif dimmed:
+                st = SHUFFLE_DIM
+                bw = max(1, px(1))
+            else:
+                st = SHUFFLE_STYLE.get(kind, SHUFFLE_STYLE["SML"])
+                bw = max(2, px(2.2 if (self.focus_high and high) else (1.8 if high else 1.1)))
+
+            o = bw / 2.0
+            cv.create_rectangle(x0, y0, x1, y1, fill=st["bg"], outline="")
+            border = cv.create_rectangle(x0 + o, y0 + o, x1 - o, y1 - o, outline=st["line"], width=bw)
+
+            cx = (x0 + x1) / 2.0
+            iy = y0 + ch * 0.36
+            ty = y0 + ch * 0.74
+            icon_col = st["fg"] if opened else st["icon"]
+            fg = st["fg"]
+
+            if kind == "HRT":
+                cv.create_text(cx, iy, text="♥", fill=icon_col, font=fl.f_head)
+                label = "红心"
+            elif kind == "TOM":
+                # 自绘属性书小图标（深蓝书封 + 金饰条 + 浅色书页，避免补充平面 emoji 在 Tk 8.6 报错）
+                bw_i, bh_i = px(13), px(12)
+                bx0, by0 = cx - bw_i / 2.0, iy - bh_i / 2.0
+                cv.create_rectangle(bx0, by0, bx0 + bw_i, by0 + bh_i, fill=icon_col, outline=fg, width=1)
+                cv.create_line(bx0 + bw_i * 0.25, by0 + 1, bx0 + bw_i * 0.25, by0 + bh_i - 1,
+                               fill="#0e1b30" if not opened else st["bg"], width=max(1, px(1.2)))
+                cv.create_line(bx0 + bw_i * 0.45, by0 + bh_i * 0.42, bx0 + bw_i * 0.85, by0 + bh_i * 0.42,
+                               fill="#ffe28a" if not opened else fg, width=max(1, px(1.2)))
+                label = "属性书"
+            elif kind == "BIG":
+                rad = max(4, px(6.5))
+                cv.create_oval(cx - rad, iy - rad, cx + rad, iy + rad, fill=icon_col,
+                               outline="#fff0b3" if not (opened or dimmed) else st["line"], width=1)
+                label = "500"
+            else:
+                rad = max(3, px(4.0))
+                cv.create_oval(cx - rad, iy - rad, cx + rad, iy + rad, fill=icon_col, outline="")
+                label = "150"
+
+            cv.create_text(cx, ty, text=label, fill=fg, font=fl.f_bold if (high and not opened) else fl.f_tile)
+
+            if opened:
+                cv.create_line(x0 + px(5), y1 - px(5), x1 - px(5), y0 + px(5), fill=st["line"], width=max(1, px(1.2)))
+                cv.create_text(x1 - px(4), y0 + px(2), text="✓", anchor="ne", fill=st["check"], font=fl.f_tile)
+
+            cells.append({"idx": idx, "rect": (x0, y0, x1, y1), "border": border,
+                          "line": st["line"], "hi": st["hi"]})
+        self._cells = cells
+        self._hover = None
+
+        n_open = len(self.opened)
+        if n_open >= shuffle.OPEN_TRIES:
+            self.l_count.configure(text=f"已开满 {n_open}/{shuffle.OPEN_TRIES} ✓", fg=C["ok"])
+        else:
+            self.l_count.configure(text=f"已开 {n_open}/{shuffle.OPEN_TRIES}", fg=C["gold"] if n_open else C["dim"])
+
+        rem = {"HRT": 0, "TOM": 0, "BIG": 0, "SML": 0}
+        for i, k in enumerate(self.board):
+            if i not in self.opened and k in rem:
+                rem[k] += 1
+        foot = f"剩 ♥{rem['HRT']} · 属性书{rem['TOM']} · 500×{rem['BIG']} · 150×{rem['SML']}"
+        if self.partial:
+            foot += " · 仅追踪部分轮次"
+        elif n_open >= shuffle.OPEN_TRIES:
+            foot += " · 点 × 关闭"
+        else:
+            foot += " · 左键标已开"
+        self.l_foot.configure(text=foot, fg=C["warn"] if self.partial else C["dim"])
+
+    def _hit(self, x: float, y: float) -> int | None:
+        for c in self._cells:
+            x0, y0, x1, y1 = c["rect"]
+            if x0 <= x < x1 and y0 <= y < y1:
+                return c["idx"]
+        return None
+
+    def _set_hover(self, idx: int | None) -> None:
+        if idx == self._hover:
+            return
+        for j, bright in ((self._hover, False), (idx, True)):
+            if j is not None and j < len(self._cells):
+                c = self._cells[j]
+                self.cv.itemconfigure(c["border"], outline=c["hi"] if bright else c["line"])
+        self._hover = idx
+
+    def _on_motion(self, e):
+        self._set_hover(self._hit(e.x, e.y))
+
+    def _on_leave(self, _e=None):
+        self._set_hover(None)
+
+    def _on_click(self, e):
+        idx = self._hit(e.x, e.y)
+        if idx is not None:
+            self.toggle_opened(idx)
+        return "break"
+
+    def _press(self, e):
+        if self._pos is None:
+            w, h = self._window_size()
+            self._pos = self._default_pos(w, h)
+        self._drag = [e.x_root, e.y_root, self._pos[0], self._pos[1], False]
+
+    def _motion(self, e):
+        d = self._drag
+        if not d:
+            return
+        dx, dy = e.x_root - d[0], e.y_root - d[1]
+        if not d[4] and abs(dx) + abs(dy) < self.fl.px(4):
+            return
+        d[4] = True
+        w, h = self._window_size()
+        self._pos = self._clamp(d[2] + dx, d[3] + dy, w, h)
+        self.top.geometry(f"+{self._pos[0]}+{self._pos[1]}")
+
+    def _release(self, _e):
+        d, self._drag = self._drag, None
+        if d and d[4] and self._pos is not None:
+            self.fl._save(shuffle_x=self._pos[0], shuffle_y=self._pos[1])
+
+
 class Floater:
     def __init__(self, app, open_details, cfg: dict, save_cfg=None, log=print, use_hotkeys: bool = True):
         overlay.set_dpi_aware()
@@ -838,6 +1225,14 @@ class Floater:
         self._marks_raised = 0.0
         self._marks_checked: tuple | None = None
         self._hints_checked: tuple | None = None
+        # 神秘洗牌纯视觉追踪（app.shuffle_watch 由 run.py 设置）与独立置顶 4×6 迷你棋盘
+        self.shuffle = getattr(app, "shuffle_watch", None)
+        self._shuffle_seq = -1
+        self._shuffle_auto_shown: bool | None = None
+        self._shuffle_board_seq = 0
+        self._shuffle_snap: shuffle.ShuffleSnapshot | None = None
+        self.shuffle_board = ShuffleBoard(self)
+        self._sync_shuffle_bar()
         self.hk = hotkeys.Hotkeys(cfg.get("hotkeys"), log=log) if use_hotkeys else None
         if self.hk and hasattr(app, "hotkeys"):
             app.hotkeys = self.hk.status
@@ -952,6 +1347,7 @@ class Floater:
             w.bind("<ButtonRelease-1>", lambda e: self._release(e, click_toggles=False))
 
         self._build_adjust(inner)
+        self._build_shuffle_bar(inner)
         t = self.txt = tk.Text(inner, wrap="word", font=self.f_body, bg=C["bg"], fg=C["text"], bd=0,
                                highlightthickness=0, cursor="arrow", takefocus=0,
                                selectbackground=C["bg"], inactiveselectbackground=C["bg"])
@@ -982,7 +1378,8 @@ class Floater:
         for seq in ("<Button-1>", "<B1-Motion>", "<Double-1>", "<Triple-1>"):
             t.bind(seq, lambda e: "break")  # 只读展示，禁止选中文字
         # 面板上按住 Ctrl 滚滚轮：调悬浮窗大小（不按 Ctrl 时照常滚动内容）
-        for w in (bar, head, self.l_hero, self.l_gold, t, *self._head_btns, *self._adj_widgets):
+        for w in (bar, head, self.l_hero, self.l_gold, t, *self._head_btns, *self._adj_widgets,
+                  *self._shuffle_widgets):
             w.bind("<Control-MouseWheel>", self._wheel_scale)
         # 面板第一次显示时文字区的实际宽度要等窗口真正铺开后才确定，宽度变化时重新量高度
         self._text_w = 0
@@ -1014,6 +1411,7 @@ class Floater:
         t.tag_configure("grid_head", spacing1=px(5), spacing3=px(3))
         t.tag_configure("route_head", spacing1=px(5), spacing3=px(3))
         self._layout_adjust()
+        self._layout_shuffle_bar()
         self._layout_search()
 
     def _make_btn(self, parent, text: str, cmd) -> tk.Label:
@@ -1084,6 +1482,105 @@ class Floater:
     def _adj_value(self, key: str) -> float:
         return self.user_scale if key == "scale" else self.opacity
 
+    # ---------------------------------------------------------------- 面板底部「神秘洗牌」控制栏
+    def _build_shuffle_bar(self, inner):
+        bg = C["adj_bg"]
+        bar = self.shuffle_bar = tk.Frame(inner, bg=bg)
+        tk.Frame(bar, bg=C["line"], height=1).pack(side="top", fill="x")
+        row = self.shuffle_row = tk.Frame(bar, bg=bg)
+        row.pack(fill="x")
+        self.l_shuffle = tk.Label(row, text="神秘洗牌：待命", font=self.f_tiny, fg=C["dim"], bg=bg, anchor="w")
+        self.b_shuffle_board = self._make_btn(row, "棋盘", self.toggle_shuffle_board)
+        self.b_shuffle = self._make_btn(row, "洗牌追踪", self.toggle_shuffle_track)
+        self.b_shuffle_board.pack(side="right")
+        self.b_shuffle.pack(side="right")
+        self.l_shuffle.pack(side="left", fill="x", expand=True)
+        bar.pack(side="bottom", fill="x")
+        self._shuffle_widgets = [bar, row, self.l_shuffle, self.b_shuffle, self.b_shuffle_board]
+
+    def _layout_shuffle_bar(self):
+        px = self.px
+        self.shuffle_row.pack_configure(padx=px(10), pady=(px(4), px(5)))
+        for b in (self.b_shuffle, self.b_shuffle_board):
+            b.configure(padx=px(6), pady=px(1))
+            b.pack_configure(padx=(px(4), 0))
+
+    def _sync_shuffle_bar(self):
+        snap = getattr(self, "_shuffle_snap", None)
+        board = getattr(self, "shuffle_board", None)
+        has_board = board is not None and board.board is not None
+        tracking = bool(snap and snap.state in ("REVEAL", "BOX_DROP", "SHUFFLE"))
+
+        if tracking:
+            color = C["info"] if snap.state == "REVEAL" else C["warn"]
+            self.l_shuffle.configure(text=f"神秘洗牌：{snap.message}", fg=color)
+            self.b_shuffle.configure(text="停止追踪")
+            self._btn_on.add(self.b_shuffle)
+        elif snap and snap.state == "DONE":
+            self.l_shuffle.configure(text=f"神秘洗牌：{snap.message}", fg=C["ok"])
+            self.b_shuffle.configure(text="洗牌追踪")
+            self._btn_on.discard(self.b_shuffle)
+        elif snap and snap.state == "FAILED":
+            self.l_shuffle.configure(text=f"神秘洗牌：{snap.message}", fg=C["bad"])
+            self.b_shuffle.configure(text="洗牌追踪")
+            self._btn_on.discard(self.b_shuffle)
+        else:
+            auto = config.floater_flag(self.cfg.get("floater"), "shuffle_auto") if self.shuffle is not None else False
+            hint = "亮牌自动追踪中" if auto else "待命"
+            self.l_shuffle.configure(text=f"神秘洗牌：{hint}", fg=C["dim"])
+            self.b_shuffle.configure(text="洗牌追踪")
+            self._btn_on.discard(self.b_shuffle)
+        self._style_btn(self.b_shuffle)
+
+        if has_board:
+            if not self.b_shuffle_board.winfo_manager():
+                self.b_shuffle_board.pack(side="right", before=self.b_shuffle)
+                self.b_shuffle_board.pack_configure(padx=(self.px(4), 0))
+            if board.open:
+                self._btn_on.add(self.b_shuffle_board)
+            else:
+                self._btn_on.discard(self.b_shuffle_board)
+            self._style_btn(self.b_shuffle_board)
+        else:
+            self._btn_on.discard(self.b_shuffle_board)
+            if self.b_shuffle_board.winfo_manager():
+                self.b_shuffle_board.pack_forget()
+
+    def toggle_shuffle_track(self):
+        """面板「洗牌追踪」按钮：开始手动追踪，或停止进行中的追踪。"""
+        if self.shuffle is None:
+            self.l_shuffle.configure(text="神秘洗牌：当前环境不支持读屏", fg=C["bad"])
+            return
+        if self.shuffle.is_tracking():
+            self.shuffle.cancel()
+        else:
+            self.shuffle.start_manual()
+        self._sync_shuffle(self.cfg.get("floater") or {})
+
+    def toggle_shuffle_board(self):
+        board = getattr(self, "shuffle_board", None)
+        if board is not None and board.board is not None:
+            board.toggle()
+
+    def _sync_shuffle(self, f: dict):
+        sw = getattr(self, "shuffle", None)
+        if sw is None:
+            return
+        auto = config.floater_flag(f, "shuffle_auto")
+        sw.auto_enabled = auto and not self._hidden_user
+        snap = sw.snapshot()
+        if snap.seq == self._shuffle_seq and auto == self._shuffle_auto_shown:
+            return
+        self._shuffle_seq = snap.seq
+        self._shuffle_auto_shown = auto
+        self._shuffle_snap = snap
+        self._sync_shuffle_bar()
+        if self._view and self._flash_left <= 0:
+            self._paint_icon(self._view)
+        if snap.board_seq != self._shuffle_board_seq and snap.board is not None:
+            self._shuffle_board_seq = snap.board_seq
+            self.shuffle_board.set_board(snap.board, partial=snap.partial, show=True)
+
     def _sync_adjust(self):
         """调节区的滑块和百分比跟当前的大小 / 不透明度对上（详情页、Ctrl+滚轮改了也一样）。"""
         for key, row in self._adj.items():
@@ -1147,6 +1644,8 @@ class Floater:
             overlay.set_opacity(self.icon_hwnd, self.opacity, KEY_RGB)
             overlay.set_opacity(self.panel_hwnd, self.opacity)
             overlay.set_opacity(self.tip_hwnd, self.opacity)
+            if getattr(self, "shuffle_board", None) is not None:
+                self.shuffle_board.apply_opacity()
             return
         for w in (self.root, getattr(self, "panel", None), getattr(self, "tip", None)):
             if w is not None:
@@ -1154,6 +1653,8 @@ class Floater:
                     w.attributes("-alpha", self.opacity)
                 except tk.TclError:
                     pass
+        if getattr(self, "shuffle_board", None) is not None:
+            self.shuffle_board.apply_opacity()
 
     def _build_tip(self):
         tp = self.tip = tk.Toplevel(self.root)
@@ -1234,6 +1735,8 @@ class Floater:
         self._tip_h = self.px(120)
         self.tip.geometry(f"{self._tip_w_px()}x{self._tip_h}")
         self._panel_h = self.px(160)
+        if getattr(self, "shuffle_board", None) is not None:
+            self.shuffle_board.apply_scale()
         if self.panel_open and self._visible():
             self._render_panel()  # 按新字号重排内容，量出新高度，重新摆放
         self.log(f"悬浮窗大小改为 {round(s * 100)}%（总缩放 {self.scale:.2f}）")
@@ -1293,6 +1796,8 @@ class Floater:
 
     def _paint_icon(self, view: dict, flash: bool = False):
         cv, size = self.cv, self.px(ICON)
+        snap = getattr(self, "_shuffle_snap", None)
+        tracking = bool(snap and snap.state in ("REVEAL", "BOX_DROP", "SHUFFLE"))
         n = view["badge"]
         if n:
             # 绿色：能从物品栏合成；金色：古董配件已齐，等商店刷出
@@ -1303,6 +1808,16 @@ class Floater:
             cv.itemconfigure(self._t_main, text=str(n) if n < 100 else "99+", fill=fg, font=self.f_num)
             cv.coords(self._t_main, size / 2, size * 0.42)
             cv.itemconfigure(self._t_sub, text="待刷出" if ready else "可合成", fill=fg)
+        elif tracking:
+            # 神秘洗牌追踪中：圆标显示实时轮次，收起面板时也能一眼确认正在追踪
+            is_shuf = snap.state == "SHUFFLE"
+            cv.itemconfigure(self._oval, fill="#122645" if not is_shuf else "#2a2010",
+                             outline=C["info"] if not is_shuf else C["gold"])
+            cv.itemconfigure(self._t_main, text=f"{snap.round_num}/{snap.total_rounds}" if is_shuf else "洗",
+                             fill="#ffffff", font=self.f_bold if is_shuf else self.f_char)
+            cv.coords(self._t_main, size / 2, size * 0.42)
+            cv.itemconfigure(self._t_sub, text="洗牌中" if is_shuf else "亮牌中",
+                             fill=C["note_fg"] if is_shuf else C["info"])
         else:
             cv.itemconfigure(self._oval, fill=C["icon_hover"] if self._hover else C["icon"],
                              outline=RING.get(view["state"], RING["wait"]))
@@ -2132,6 +2647,8 @@ class Floater:
         head_h = self.head_bar.winfo_reqheight() + 1 + 4  # 标题区 + 分隔线 + 两层边框
         if self.adjust_open:
             head_h += self.adj.winfo_reqheight()  # 展开的调节区
+        if getattr(self, "shuffle_bar", None) is not None:
+            head_h += self.shuffle_bar.winfo_reqheight()  # 底部神秘洗牌栏
         _, top, _, bottom = self._area()
         self._panel_h = max(self.px(80), min(head_h + text_h, int((bottom - top) * MAX_PANEL_RATIO)))
         self._place_panel()
@@ -2213,6 +2730,9 @@ class Floater:
             self._hide_tip()
             self.panel.withdraw()
             self.root.withdraw()
+        board = getattr(self, "shuffle_board", None)
+        if board is not None:
+            board.apply_visibility()
 
     def set_click_through(self, on: bool, save: bool = True):
         """面板鼠标穿透：点击和悬停都落到游戏上。圆标不受影响，点圆标或按快捷键恢复。"""
@@ -2242,6 +2762,15 @@ class Floater:
                 self.toggle()
         elif name == "click_through":
             self.set_click_through(not self._click_through)
+        elif name == "shuffle":
+            if self.shuffle is not None and self.shuffle.is_tracking():
+                self.shuffle.cancel()
+                self._sync_shuffle(self.cfg.get("floater") or {})
+            elif getattr(self, "shuffle_board", None) is not None and self.shuffle_board.open:
+                self.shuffle_board.close()
+            elif self.shuffle is not None:
+                self.shuffle.start_manual()
+                self._sync_shuffle(self.cfg.get("floater") or {})
 
     def _poll_keys(self):
         if self._stop:
@@ -2437,6 +2966,8 @@ class Floater:
                 self.hk.close()
             if self.shop is not None:
                 self.shop.stop()
+            if getattr(self, "shuffle", None) is not None:
+                self.shuffle.stop()
             self.root.destroy()
             return
         now = time.time()
@@ -2458,6 +2989,8 @@ class Floater:
                 self._apply_visibility()
             if self.shop is not None:
                 self._sync_marks(f, now)
+            if getattr(self, "shuffle", None) is not None:
+                self._sync_shuffle(f)
             self._follow_dota(now)
             if self._search_active and overlay.IS_WIN and now - self._search_since > 1.0 \
                     and overlay.foreground_window() != self.panel_hwnd:
@@ -2477,6 +3010,8 @@ class Floater:
                     self.marks.keep_on_top()
                 if self.badges is not None:
                     self.badges.keep_on_top()
+                if getattr(self, "shuffle_board", None) is not None:
+                    self.shuffle_board.keep_on_top()
         except Exception as e:  # noqa: BLE001 - 刷新出错不能让图标消失
             if not self._err_logged:
                 self._err_logged = True

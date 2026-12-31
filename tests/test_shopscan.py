@@ -422,19 +422,47 @@ class HardeningTest(unittest.TestCase):
         self.assertEqual([(m.name, m.under) for m, _ in skipped], [("item_x", "成品甲")])
         self.assertAlmostEqual(skipped[0][1].lum, 0.06, delta=0.03)
 
-    def test_frame_geometry_is_thick_and_clear_of_icon(self):
-        for h, kind in ((52, "part"), (104, "watch"), (90, "part")):
+    def test_frame_geometry_is_compact_and_clear_of_lock_button(self):
+        for h, kind in ((52, "part"), (52, "watch"), (104, "watch"), (90, "part")):
             rect = (1000, 400, h * 88 / 64, h)
             X, Y, Wd, Hd, t, o = shopscan.frame_geometry(rect, kind)
             pad = 1000 - X
             self.assertEqual((pad, 400 - Y), (pad, pad))
             self.assertEqual((Wd, Hd), (round(rect[2]) + 2 * pad, h + 2 * pad))
             gap = pad - t - 2 * o
-            self.assertGreater(gap, rect[3] * 0.045)  # _refine 放大 9%（每边 4.5%）也碰不到框
+            self.assertGreaterEqual(gap, 1)  # 框在图标外面，不压进图标本身
+            # 主商品图标上方到锁定按钮（.ItemLockButton）空隙约 10~12px（1080p），外扩 pad 必须留足余量
+            self.assertLessEqual(pad, round(h * 0.14))
             if h >= 100:
-                self.assertGreaterEqual(t, 8)  # 4K 下框线够粗
+                self.assertGreaterEqual(t, 4)  # 4K 下框线依然清楚
             px, py = shopscan.frame_probe(rect, kind)
             self.assertTrue(Y + o <= py < Y + o + t and X < px < X + Wd)  # 探测点在彩色线上
+        # 紧贴的框画进画面后，缓存重扫与冷扫都不影响认图标
+        cat = advisor.Catalog(gamedata(), None)
+        canvas, _ = shop_canvas()
+        sc = shopscan.Scanner(shopscan.Templates(lambda n: shopscan.png_rgba(FakeIcons().png(n))))
+        names, parts = sorted(cat.items), shopscan.parts_lookup(cat)
+        im0 = canvas.image()
+        offers0 = sc.scan(lambda x, y, ww, hh: im0.crop(x, y, ww, hh), W, H, names, parts, now=1.0)
+        buf = bytearray(im0.data)
+        for rect, kind in ([(o.rect, "watch") for o in offers0]
+                           + [(r.rect, "part") for o in offers0 for r in o.rows]):
+            X, Y, Wd, Hd, t, o = shopscan.frame_geometry(rect, kind)
+            for yy in range(max(0, Y), min(im0.h, Y + Hd)):
+                for xx in range(max(0, X), min(im0.w, X + Wd)):
+                    d = min(xx - X, X + Wd - 1 - xx, yy - Y, Y + Hd - 1 - yy)
+                    if d < o or (o + t <= d < 2 * o + t):
+                        col = shopscan.OUTLINE_RGB
+                    elif o <= d < o + t:
+                        col = shopscan.MARK_RGB[kind]
+                    else:
+                        continue
+                    p = (yy * im0.w + xx) * im0.bpp
+                    buf[p + im0.ri], buf[p + im0.gi], buf[p + im0.bi] = col
+        im1 = shopscan.Image(im0.w, im0.h, bytes(buf), im0.order, im0.ox, im0.oy)
+        offers1 = sc.scan(lambda x, y, ww, hh: im1.crop(x, y, ww, hh), W, H, names, parts, now=2.0)
+        self.assertEqual([o.name for o in offers1], [o.name for o in offers0])
+        self.assertEqual([[r.name for r in o.rows] for o in offers1], [[r.name for r in o.rows] for o in offers0])
 
     @unittest.skipUnless(overlay.IS_WIN, "只在 Windows 上有")
     def test_describe_window_and_z_order_helpers(self):

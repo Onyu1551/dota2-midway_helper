@@ -689,11 +689,12 @@ OUTLINE_RGB = (0x0b, 0x0c, 0x10)  # 彩色框线两边各描一道深色边，�
 
 def frame_geometry(rect: tuple, kind: str) -> tuple[int, int, int, int, int, int]:
     """框窗口在屏幕上的 (X, Y, 宽, 高) 和彩色线宽 t、深色描边宽 o，都按图标大小算。
-    框画在图标外面一圈，中间留出缝：比 _refine 放大 9% 能碰到的范围还宽，框被截进画面也不影响认图标。"""
+    贴近图标外缘（窄透明缝 + 紧凑线宽），既不压进图标本身影响下一帧认图，也不会向外撑太大
+    挡住商品上方的锁定按钮（.ItemLockButton）、下方总价或配件卡片文字。"""
     x, y, w, h = rect
-    t = max(2, round(h / 14)) + (1 if kind == "watch" else 0)
-    o = max(1, round(h / 52))
-    gap = max(3, round(h / 12))
+    t = max(2, round(h / 26)) + (1 if kind == "watch" else 0)
+    o = 1
+    gap = max(1, round(h / 36))
     pad = gap + 2 * o + t
     return round(x) - pad, round(y) - pad, round(w) + 2 * pad, round(h) + 2 * pad, t, o
 

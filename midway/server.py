@@ -65,6 +65,7 @@ class App:
         self.allow_lan = False  # --lan 时允许用局域网 IP 访问
         self.icons = None  # IconStore，由 run.py 设置
         self.shop_watch = None  # 商店读屏（shopwatch.ShopWatcher），开悬浮窗时由 run.py 设置
+        self.shuffle_watch = None  # 神秘洗牌读屏追踪（shuffle.ShuffleWatcher），开悬浮窗时由 run.py 设置
         # 收不到游戏数据时的诊断。由 run.py 打开；测试里默认关闭，免得读到真实的游戏进程、往游戏目录里写文件
         self.diag_enabled = False
         self.auto_fix_cfg = False  # 正在运行的游戏装在别处时，把 GSI 配置也写进那个目录
@@ -235,15 +236,17 @@ class App:
                 "shop_marks": config.floater_flag(f, "shop_marks"),
                 "souvenir_hints": config.floater_flag(f, "souvenir_hints"),
                 "shop_pick_hints": config.floater_flag(f, "shop_pick_hints"),
+                "shuffle_auto": config.floater_flag(f, "shuffle_auto"),
                 # 悬浮窗大小（倍率，乘在系统 DPI 缩放上），悬浮窗每 0.25 秒看一次，改了立即生效
                 "float_scale": config.float_scale(f),
                 # 悬浮面板、数值卡片和圆标的不透明度（40%~100%），商店框和角标不受影响
                 "float_opacity": config.float_opacity(f),
-                "shop_marks_available": self.shop_watch is not None}
+                "shop_marks_available": self.shop_watch is not None,
+                "shuffle_available": self.shuffle_watch is not None}
 
     def set_settings(self, data: dict) -> dict:
         changes = {k: bool(data[k]) for k in ("only_with_dota", "click_through", "shop_marks", "souvenir_hints",
-                                              "shop_pick_hints") if k in data}
+                                              "shop_pick_hints", "shuffle_auto") if k in data}
         if "float_scale" in data:
             scale = config.clamp_float_scale(data["float_scale"])
             if scale is None:

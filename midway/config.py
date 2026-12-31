@@ -21,8 +21,8 @@ FLOAT_OPACITY_MIN = 0.4
 FLOAT_OPACITY_MAX = 1.0
 FLOAT_OPACITY_STEP = 0.05
 # 悬浮窗设置（cfg["floater"]）里默认打开的开关：商店画框、选纪念品时在游戏里显示难度 5+ 选取率角标、
-# 买装备时在游戏商店里给主商品和限时特惠装备贴通关局选取率角标。三个开关各管各的
-FLOATER_DEFAULTS = {"shop_marks": True, "souvenir_hints": True, "shop_pick_hints": True}
+# 买装备时在游戏商店里给主商品和限时特惠装备贴通关局选取率角标、神秘洗牌亮牌自动追踪。四个开关各管各的
+FLOATER_DEFAULTS = {"shop_marks": True, "souvenir_hints": True, "shop_pick_hints": True, "shuffle_auto": True}
 
 
 def floater_flag(section: dict | None, key: str) -> bool:

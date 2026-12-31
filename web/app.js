@@ -586,6 +586,10 @@ function renderSettings(adv) {
     <label class="opt"><input type="checkbox" data-setting="shop_pick_hints"${s.shop_pick_hints ? ' checked' : ''}>
       买装备时在商店里显示选取率：在主商品和限时特惠装备上方标出本英雄通关局选取率，最高且 ≥10% 的标 ★（不用关注装备）</label>`;
   }
+  if (s.shuffle_available) {
+    html += `<label class="opt"><input type="checkbox" data-setting="shuffle_auto"${s.shuffle_auto ? ' checked' : ''}>
+      神秘洗牌自动追踪：进入「神秘洗牌」亮牌画面时自动识别 24 格奖励并追踪 7 轮洗牌，结束后弹出 4×6 迷你棋盘（也可按快捷键或点面板「洗牌追踪」手动启动）</label>`;
+  }
   html += keys.length
     ? `<div class="sub">快捷键（游戏里也能用，可以在 data/config.json 的 hotkeys 里改）</div>${keys.map(k =>
       `<div class="aug-row"><span class="label">${esc(k.keys)}</span><span class="${k.ok ? '' : 'no'}">${esc(k.label)}${k.ok ? '' : '（注册失败，可能被其他程序占用）'}</span></div>`).join('')}`
