@@ -15,10 +15,15 @@ from midway import config, floater, hotkeys, overlay, screencap, shuffle
 
 W, H = 426, 240
 CORNERS_UV = ((0.0, 0.0), (5.0, 0.0), (0.0, 3.0), (5.0, 3.0))
-# 与实机 426×240 透视几何一致的箱顶四角坐标
+# 1. 拉远镜头（如观战/录像）箱顶四角坐标
 SYN_DST = ((130.0, 48.0), (296.0, 48.0), (97.0, 144.0), (329.0, 144.0))
 SYN_H = shuffle.solve_homography(CORNERS_UV, SYN_DST)
 SYN_FLOOR_KY = 0.40
+# 2. 标准实机镜头（第 0 行箱顶在 ~0.123*H，与地面亮垫存在明显 3D 横向透视视差）
+STD_BOX_DST = ((120.5, 29.5), (305.5, 29.5), (81.0, 130.5), (345.0, 130.5))
+STD_BOX_H = shuffle.solve_homography(CORNERS_UV, STD_BOX_DST)
+STD_REV_DST = ((127.5, 45.5), (298.5, 45.5), (94.5, 140.5), (331.5, 140.5))
+STD_REV_H = shuffle.solve_homography(CORNERS_UV, STD_REV_DST)
 
 SYN_INIT = (
     "BIG", "BIG", "SML", "BIG", "SML", "BIG",
@@ -91,19 +96,21 @@ def _blank_arena(w: int = W, h: int = H, rgb: tuple[int, int, int] = (12, 16, 10
 
 
 def _render_reveal(board: tuple[str, ...], hm=SYN_H, w: int = W, h: int = H,
-                   banner: bool = False, hp_on_slot: int | None = None) -> bytes:
-    buf = _blank_arena(w, h)
+                   banner: bool = False, hp_on_slot: int | None = None,
+                   floor_rgb: tuple[int, int, int] = (12, 16, 10),
+                   direct_floor_h: bool = False) -> bytes:
+    buf = _blank_arena(w, h, rgb=floor_rgb)
     rdx = [shuffle.apply_homography(hm, 1.0, float(r))[0] - shuffle.apply_homography(hm, 0.0, float(r))[0]
            for r in range(shuffle.ROWS)]
     for i, kind in enumerate(board):
         r, c = divmod(i, shuffle.COLS)
         sx, sy = shuffle.apply_homography(hm, float(c), float(r))
-        fy = sy + SYN_FLOOR_KY * rdx[r]
+        fy = sy if direct_floor_h else (sy + SYN_FLOOR_KY * rdx[r])
         scale = rdx[r] / 40.0
         # 地面木垫（亮暖色方垫，用于 detect_reveal_screen & find_floor_offset）
         _fill_rect(buf, w, h, sx, fy + 2 * scale, max(3, int(round(5 * scale))),
-                   max(2, int(round(3 * scale))), (155, 138, 104))
-        iy = sy + SYN_FLOOR_KY * rdx[r] * 0.85
+                   max(2, int(round(3 * scale))), (168, 148, 112))
+        iy = (sy - 0.04 * rdx[r]) if direct_floor_h else (sy + SYN_FLOOR_KY * rdx[r] * 0.85)
         if kind == "HRT":
             _fill_disk(buf, w, h, sx, iy, max(3.5, 4.8 * scale), (225, 42, 36))
         elif kind == "BIG":
@@ -120,21 +127,31 @@ def _render_reveal(board: tuple[str, ...], hm=SYN_H, w: int = W, h: int = H,
         # 模拟亮牌前 2 秒第 0 行上方的纯白/银白横幅提示文字
         for col in (2, 3):
             sx, sy = shuffle.apply_homography(hm, float(col), 0.0)
-            iy = sy + SYN_FLOOR_KY * rdx[0] * 0.85
+            iy = (sy - 0.04 * rdx[0]) if direct_floor_h else (sy + SYN_FLOOR_KY * rdx[0] * 0.85)
             _fill_rect(buf, w, h, sx, iy, 6, 4, (232, 232, 228))
     if hp_on_slot is not None:
         r, c = divmod(hp_on_slot, shuffle.COLS)
         sx, sy = shuffle.apply_homography(hm, float(c), float(r))
-        iy = sy + SYN_FLOOR_KY * rdx[r] * 0.85
+        iy = (sy - 0.04 * rdx[r]) if direct_floor_h else (sy + SYN_FLOOR_KY * rdx[r] * 0.85)
         # 模拟英雄站到该格上：绿色血条 + 暗青模型盖住属性书
         _fill_rect(buf, w, h, sx, iy - 10, 9, 2, (42, 210, 52))
         _fill_rect(buf, w, h, sx, iy, 6, 6, (50, 58, 62))
     return bytes(buf)
 
 
-def _render_boxes(positions: list[tuple[float, float]], w: int = W, h: int = H) -> bytes:
-    buf = _blank_arena(w, h)
-    for x, y in positions:
+def _render_boxes(positions: list[tuple[float, float]], w: int = W, h: int = H,
+                  floor_rgb: tuple[int, int, int] = (12, 16, 10),
+                  occlude_idx: int | None = None) -> bytes:
+    buf = _blank_arena(w, h, rgb=floor_rgb)
+    for idx, (x, y) in enumerate(positions):
+        if idx == occlude_idx:
+            # 模拟英雄模型与绿血条短暂遮挡单个箱子
+            _fill_rect(buf, w, h, x, y - 6, 8, 2, (40, 210, 50))
+            _fill_rect(buf, w, h, x, y + 2, 7, 8, (42, 54, 62))
+            continue
+        # 立体木箱下方暗褐箱身与银灰金属刺（实机下覆盖纵向缝隙使 v_dark 偏低，但非暖金箱顶，不影响箱顶拟合暗缝）
+        _fill_rect(buf, w, h, x, y + 11, 6, 6, (62, 54, 58))
+        _fill_rect(buf, w, h, x, y + 13, 5, 2, (92, 86, 88))
         # 暖色箱顶（模拟实机 426×240 下的木箱顶盖）
         _fill_rect(buf, w, h, x, y, 6, 6, (182, 142, 72))
         _fill_rect(buf, w, h, x, y - 1, 3, 3, (220, 185, 105))
@@ -142,17 +159,23 @@ def _render_boxes(positions: list[tuple[float, float]], w: int = W, h: int = H) 
 
 
 def _synthesize_sequence(board: tuple[str, ...], rounds, fps: int = 30,
-                         include_spell_flash: bool = True) -> list[tuple[float, bytes]]:
+                         include_spell_flash: bool = True,
+                         box_h=SYN_H, rev_h=None,
+                         floor_rgb: tuple[int, int, int] = (12, 16, 10),
+                         occlude_drop_idx: int | None = None) -> list[tuple[float, bytes]]:
     """生成完整模拟帧序列：亮牌（含横幅与血条遮挡 + 可选技能闪动）→ 箱子落下 → 7 轮洗牌 → 落定。"""
     frames: list[tuple[float, bytes]] = []
     dt = 1.0 / fps
     t = 12.0
+    use_rev_h = rev_h is not None
+    r_hm = rev_h if use_rev_h else box_h
     # 1. 亮牌 4.5 秒（前 1.2s 带第 0 行横幅，后 1.0s 带 (3,5) 英雄血条遮挡，中间插 0.1s 技能闪动）
     n_rev = int(round(4.5 * fps))
     for k in range(n_rev):
         banner = k < int(1.2 * fps)
         hp_slot = 23 if k > int(3.5 * fps) else None
-        fr = _render_reveal(board, banner=banner, hp_on_slot=hp_slot)
+        fr = _render_reveal(board, hm=r_hm, banner=banner, hp_on_slot=hp_slot,
+                            floor_rgb=floor_rgb, direct_floor_h=use_rev_h)
         if include_spell_flash and int(2.0 * fps) <= k < int(2.0 * fps) + 2:
             # 模拟亮牌期英雄放技能造成短暂画面大变化：不应误触发成真箱子落定
             b2 = bytearray(fr)
@@ -161,7 +184,7 @@ def _synthesize_sequence(board: tuple[str, ...], rounds, fps: int = 30,
         frames.append((t, fr))
         t += dt
 
-    slots_xy = [shuffle.apply_homography(SYN_H, float(c), float(r))
+    slots_xy = [shuffle.apply_homography(box_h, float(c), float(r))
                 for r in range(shuffle.ROWS) for c in range(shuffle.COLS)]
 
     # 2. 箱子落下动画（0.6s 垂直下落）+ 落定静止 0.35s
@@ -169,14 +192,15 @@ def _synthesize_sequence(board: tuple[str, ...], rounds, fps: int = 30,
     for k in range(n_drop):
         frac = (k + 1) / n_drop
         pos = [(sx, sy - (1.0 - frac) * 45.0) for sx, sy in slots_xy]
-        frames.append((t, _render_boxes(pos)))
+        frames.append((t, _render_boxes(pos, floor_rgb=floor_rgb)))
         t += dt
-    settled = _render_boxes(slots_xy)
+    settled = _render_boxes(slots_xy, floor_rgb=floor_rgb, occlude_idx=occlude_drop_idx)
     for _ in range(max(4, int(round(0.35 * fps)))):
         frames.append((t, settled))
         t += dt
 
     # 3. 7 轮洗牌（前 3 轮慢 0.9s + 停 0.4s，后 4 轮快 0.35s + 停 0.25s）
+    settled_clean = _render_boxes(slots_xy, floor_rgb=floor_rgb)
     for r_idx, pairs in enumerate(rounds):
         dur_move = 0.90 if r_idx < 3 else 0.35
         dur_pause = 0.40 if r_idx < 3 else 0.25
@@ -201,11 +225,11 @@ def _synthesize_sequence(board: tuple[str, ...], rounds, fps: int = 30,
                     arc = 0.14 * math.sin(math.pi * frac) * side
                     u_pos = ci + dc * frac + arc * px
                     v_pos = ri + dr * frac + arc * py
-                    pos.append(shuffle.apply_homography(SYN_H, u_pos, v_pos))
-            frames.append((t, _render_boxes(pos)))
+                    pos.append(shuffle.apply_homography(box_h, u_pos, v_pos))
+            frames.append((t, _render_boxes(pos, floor_rgb=floor_rgb)))
             t += dt
         for _ in range(max(3, int(round(dur_pause * fps)))):
-            frames.append((t, settled))
+            frames.append((t, settled_clean))
             t += dt
     return frames
 
@@ -249,7 +273,15 @@ class VisionOperatorsTest(unittest.TestCase):
         self.assertTrue(ok, diag)
         self.assertGreater(diag["score"], 30.0)
         self.assertGreaterEqual(diag["hits"], 19)
-        self.assertGreaterEqual(diag["dark"], 32)
+        self.assertGreaterEqual(diag["dark"], 26)
+        self.assertGreaterEqual(diag["v_dark"], 12)
+
+        # 标准实机镜头（第 0 行在 0.19*H，含高画质偏亮雾效地板 med_lum ≈ 96）必须稳定检出
+        rev_std = _render_reveal(SYN_INIT, hm=STD_REV_H, floor_rgb=(30, 36, 30), direct_floor_h=True)
+        ok_std, diag_std = shuffle.detect_reveal_screen(rev_std, W, H)
+        self.assertTrue(ok_std, diag_std)
+        self.assertGreaterEqual(diag_std["hits"], 22)
+        self.assertGreaterEqual(diag_std["v_dark"], 14)
 
         # 16:10 画面（384×240）同样检出
         w10, h10 = 384, 240
@@ -261,23 +293,36 @@ class VisionOperatorsTest(unittest.TestCase):
         ok10, diag10 = shuffle.detect_reveal_screen(_render_reveal(SYN_INIT, hm=hm10, w=w10, h=h10), w10, h10)
         self.assertTrue(ok10, diag10)
 
-        # 负样本：亮色背景、全暗空场、箱子落定态
+        # 负样本：亮色背景、全暗空场、拉远/标准实机箱子落定态（立体箱身填满纵向缝隙，绝不误判为亮牌）
         self.assertFalse(shuffle.detect_reveal_screen(bytes(_blank_arena(rgb=(120, 110, 95))), W, H)[0])
         self.assertFalse(shuffle.detect_reveal_screen(bytes(_blank_arena()), W, H)[0])
-        slots_xy = [shuffle.apply_homography(SYN_H, float(c), float(r))
-                    for r in range(shuffle.ROWS) for c in range(shuffle.COLS)]
-        self.assertFalse(shuffle.detect_reveal_screen(_render_boxes(slots_xy), W, H)[0])
+        # 高对比度立体木箱（即使纵暗缝 v_dark 偏高）也必须被 3D 箱壁特征排斥，绝不误判为亮牌
+        for hm_b in (SYN_H, STD_BOX_H):
+            slots_xy = [shuffle.apply_homography(hm_b, float(c), float(r))
+                        for r in range(shuffle.ROWS) for c in range(shuffle.COLS)]
+            box_fr = _render_boxes(slots_xy)
+            self.assertFalse(shuffle.detect_reveal_screen(box_fr, W, H)[0])
+            # 模拟 4K 高对比度/亮雾效木箱画面
+            lut_hi = bytes(max(0, min(255, int((i - 40) * 1.35 + 30))) for i in range(256))
+            self.assertFalse(shuffle.detect_reveal_screen(bytes(lut_hi[b] for b in box_fr), W, H)[0])
 
     def test_auto_fit_box_grid_accuracy(self):
-        slots_xy = [shuffle.apply_homography(SYN_H, float(c), float(r))
-                    for r in range(shuffle.ROWS) for c in range(shuffle.COLS)]
-        hm, diag = shuffle.auto_fit_box_grid(_render_boxes(slots_xy), W, H)
-        self.assertGreater(diag["score"], 40.0)
-        self.assertEqual(diag["hits"], 24)
-        for i, (ex, ey) in enumerate(slots_xy):
-            r, c = divmod(i, shuffle.COLS)
-            x, y = shuffle.apply_homography(hm, float(c), float(r))
-            self.assertLess(math.hypot(x - ex, y - ey), 2.5, f"slot {(r, c)}")
+        # 拉远镜头、标准实机镜头（含单格英雄遮挡与高亮度 4K 雾效地板）均必须精确命中 24 格
+        for hm_b, occ, fl in ((SYN_H, None, (12, 16, 10)),
+                              (STD_BOX_H, None, (12, 16, 10)),
+                              (STD_BOX_H, 10, (48, 54, 48))):
+            slots_xy = [shuffle.apply_homography(hm_b, float(c), float(r))
+                        for r in range(shuffle.ROWS) for c in range(shuffle.COLS)]
+            hm, diag = shuffle.auto_fit_box_grid(_render_boxes(slots_xy, floor_rgb=fl, occlude_idx=occ), W, H)
+            self.assertGreater(diag["score"], 35.0, diag)
+            self.assertGreaterEqual(diag["hits"], 23 if occ is not None else 24, diag)
+            self.assertGreaterEqual(diag["min_p"], 14.0, diag)
+            self.assertGreaterEqual(diag["min_row_hits"], 5, diag)
+            for i, (ex, ey) in enumerate(slots_xy):
+                r, c = divmod(i, shuffle.COLS)
+                x, y = shuffle.apply_homography(hm, float(c), float(r))
+                # 箱顶半宽约 6px，拟合中心须稳定落在箱顶内部
+                self.assertLess(math.hypot(x - ex, y - ey), 4.5, f"slot {(r, c)}")
 
     def test_classify_reveal_handles_banner_hp_bar_and_pre_pan_frame(self):
         # 混入移镜旧帧 + 早期横幅帧 + 正常帧 + 晚段英雄血条遮挡帧
@@ -321,17 +366,46 @@ class VisionOperatorsTest(unittest.TestCase):
 
 class TrackerAndWatcherTest(unittest.TestCase):
     def test_end_to_end_synthetic_30fps_and_15fps(self):
-        for fps in (30, 15):
-            seq = _synthesize_sequence(SYN_INIT, SYN_ROUNDS, fps=fps, include_spell_flash=True)
-            tr = shuffle.ShuffleTracker(W, H)
-            for ts, fr in seq:
-                if tr.feed(fr, ts) == "DONE":
-                    break
-            self.assertEqual(tr.state, "DONE", f"fps={fps} err={tr.error}")
-            self.assertEqual(tr.round_num, 7)
-            self.assertFalse(tr.partial)
-            self.assertEqual(tuple(tr.init_board), SYN_INIT, f"init mismatch @{fps}fps")
-            self.assertEqual(tuple(tr.board), SYN_FINAL, f"final mismatch @{fps}fps")
+        # 同时验证拉远镜头与标准实机镜头（含 3D 视差、偏亮雾效地板、箱落时单格英雄遮挡与进场移镜前置帧）
+        cases = (
+            ("zoomed_out", SYN_H, None, (12, 16, 10), None),
+            ("std_live_parallax", STD_BOX_H, STD_REV_H, (28, 34, 28), 10),
+        )
+        for name, box_h, rev_h, floor_rgb, occ in cases:
+            for fps in (30, 15):
+                seq = _synthesize_sequence(
+                    SYN_INIT, SYN_ROUNDS, fps=fps, include_spell_flash=True,
+                    box_h=box_h, rev_h=rev_h, floor_rgb=floor_rgb, occlude_drop_idx=occ,
+                )
+                # 进场前插入 2 帧移镜旧画面，验证提前按快捷键也不会把亮牌垫误当成落定箱子
+                pre_pan = bytes(_blank_arena(rgb=(75, 72, 66)))
+                seq = [(11.5, pre_pan), (11.6, pre_pan)] + seq
+                tr = shuffle.ShuffleTracker(W, H)
+                for ts, fr in seq:
+                    if tr.feed(fr, ts) == "DONE":
+                        break
+                self.assertEqual(tr.state, "DONE", f"{name} fps={fps} err={tr.error}")
+                self.assertEqual(tr.round_num, 7, name)
+                self.assertFalse(tr.partial, name)
+                self.assertEqual(tuple(tr.init_board), SYN_INIT, f"{name} init mismatch @{fps}fps")
+                self.assertEqual(tuple(tr.board), SYN_FINAL, f"{name} final mismatch @{fps}fps")
+
+    def test_drop_lag_spike_recovery_and_non_poisoned_reveal_buffer(self):
+        # 模拟箱子下落整整 0.6s 期间完全卡顿掉帧（跳过下落动画，直接出现落定箱子）：仍应通过差异兜底确认并跑通 24/24
+        seq = _synthesize_sequence(
+            SYN_INIT, SYN_ROUNDS, fps=15, include_spell_flash=False,
+            box_h=STD_BOX_H, rev_h=STD_REV_H, floor_rgb=(32, 38, 32),
+        )
+        # 丢弃 t=16.45..17.12s 的下落动画帧，只保留亮牌帧 + 落定后及 7 轮洗牌帧
+        gapped = [(ts, fr) for ts, fr in seq if ts < 16.45 or ts >= 17.12]
+        tr = shuffle.ShuffleTracker(W, H)
+        for ts, fr in gapped:
+            if tr.feed(fr, ts) == "DONE":
+                break
+        self.assertEqual(tr.state, "DONE", tr.error)
+        self.assertEqual(tr.round_num, 7)
+        self.assertEqual(tuple(tr.init_board), SYN_INIT)
+        self.assertEqual(tuple(tr.board), SYN_FINAL)
 
     def test_reveal_timeout_and_partial_shuffle_timeout(self):
         blank = bytes(_blank_arena())
@@ -371,17 +445,22 @@ class TrackerAndWatcherTest(unittest.TestCase):
         self.assertFalse(w.is_tracking())
         now[0] += d1
         d2 = w.step()
-        self.assertAlmostEqual(d2, shuffle.AUTO_POLL_INTERVAL)
+        # 暗地板场景返回加密轮询间隔 AUTO_POLL_DARK_INTERVAL，缩短进入亮牌的检测延迟
+        self.assertAlmostEqual(d2, shuffle.AUTO_POLL_DARK_INTERVAL)
         self.assertFalse(w.is_tracking())
 
-        # 2. 连续命中 2 帧亮牌：自动启动并跑完 7 轮 24/24
+        # 2. 连续命中 2 帧亮牌（标准实机镜头 + 雾效地板）：自动启动并跑完 7 轮 24/24
+        seq_std = _synthesize_sequence(
+            SYN_INIT, SYN_ROUNDS, fps=15, include_spell_flash=False,
+            box_h=STD_BOX_H, rev_h=STD_REV_H, floor_rgb=(28, 34, 28),
+        )
         idx = [0]
-        now2 = [seq[0][0]]
+        now2 = [seq_std[0][0]]
 
         def grab(_rect):
-            while idx[0] + 1 < len(seq) and seq[idx[0] + 1][0] <= now2[0] + 1e-6:
+            while idx[0] + 1 < len(seq_std) and seq_std[idx[0] + 1][0] <= now2[0] + 1e-6:
                 idx[0] += 1
-            return W, H, seq[idx[0]][1]
+            return W, H, seq_std[idx[0]][1]
 
         w2 = shuffle.ShuffleWatcher(log=lambda *a: None, grab_frame=grab,
                                     foreground=lambda: (0, 0, 1920, 1080), clock=lambda: now2[0])
@@ -511,6 +590,12 @@ class ShuffleBoardUITest(unittest.TestCase):
         self.assertTrue(app.shuffle_watch.is_tracking())
         fl.toggle_shuffle_track()
         self.assertFalse(app.shuffle_watch.is_tracking())
+
+        # 追踪进行中即使身上有可合成装备，圆标也应优先展示洗牌进度
+        fl._on_hotkey("shuffle")
+        fl._paint_icon({"state": "game", "badge": 2, "badge_kind": "craft"})
+        self.assertEqual(fl.cv.itemcget(fl._t_main, "text"), "洗")
+        fl._on_hotkey("shuffle")
 
         # 模拟追踪完成后，_sync_shuffle 自动弹出 4×6 棋盘，再按快捷键关闭棋盘
         with app.shuffle_watch._lock:

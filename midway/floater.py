@@ -1799,17 +1799,8 @@ class Floater:
         snap = getattr(self, "_shuffle_snap", None)
         tracking = bool(snap and snap.state in ("REVEAL", "BOX_DROP", "SHUFFLE"))
         n = view["badge"]
-        if n:
-            # 绿色：能从物品栏合成；金色：古董配件已齐，等商店刷出
-            ready = view.get("badge_kind") == "ready"
-            fill, ring = (C["ready"], C["gold"]) if ready else (C["badge"], C["badge_ring"])
-            fg = C["card"] if flash else "#ffffff"
-            cv.itemconfigure(self._oval, fill=C["gold"] if flash else fill, outline=ring)
-            cv.itemconfigure(self._t_main, text=str(n) if n < 100 else "99+", fill=fg, font=self.f_num)
-            cv.coords(self._t_main, size / 2, size * 0.42)
-            cv.itemconfigure(self._t_sub, text="待刷出" if ready else "可合成", fill=fg)
-        elif tracking:
-            # 神秘洗牌追踪中：圆标显示实时轮次，收起面板时也能一眼确认正在追踪
+        if tracking:
+            # 神秘洗牌追踪中优先展示实时进度：洗牌关里无法开商店合成，圆标一眼可见正在追踪
             is_shuf = snap.state == "SHUFFLE"
             cv.itemconfigure(self._oval, fill="#122645" if not is_shuf else "#2a2010",
                              outline=C["info"] if not is_shuf else C["gold"])
@@ -1818,6 +1809,15 @@ class Floater:
             cv.coords(self._t_main, size / 2, size * 0.42)
             cv.itemconfigure(self._t_sub, text="洗牌中" if is_shuf else "亮牌中",
                              fill=C["note_fg"] if is_shuf else C["info"])
+        elif n:
+            # 绿色：能从物品栏合成；金色：古董配件已齐，等商店刷出
+            ready = view.get("badge_kind") == "ready"
+            fill, ring = (C["ready"], C["gold"]) if ready else (C["badge"], C["badge_ring"])
+            fg = C["card"] if flash else "#ffffff"
+            cv.itemconfigure(self._oval, fill=C["gold"] if flash else fill, outline=ring)
+            cv.itemconfigure(self._t_main, text=str(n) if n < 100 else "99+", fill=fg, font=self.f_num)
+            cv.coords(self._t_main, size / 2, size * 0.42)
+            cv.itemconfigure(self._t_sub, text="待刷出" if ready else "可合成", fill=fg)
         else:
             cv.itemconfigure(self._oval, fill=C["icon_hover"] if self._hover else C["icon"],
                              outline=RING.get(view["state"], RING["wait"]))

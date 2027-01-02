@@ -39,8 +39,9 @@ HIGH_VALUE = frozenset(("HRT", "TOM"))
 
 TARGET_W, TARGET_H = 426, 240
 ACTIVE_FPS = 30.0
-AUTO_POLL_INTERVAL = 1.2     # 空闲时被动检测亮牌的轮询间隔（秒）
-AUTO_CONFIRM_DELAY = 0.35    # 首次命中后二次确认间隔（秒），连中两帧才自动启动，防误触
+AUTO_POLL_INTERVAL = 0.55    # 空闲时被动检测亮牌的轮询间隔（秒）；亮场景 <1ms 早退，CPU 极低
+AUTO_POLL_DARK_INTERVAL = 0.35  # 暗地板场景（可能刚进入洗牌关）加密轮询，缩短首次识别延迟
+AUTO_CONFIRM_DELAY = 0.20    # 首次命中后二次确认间隔（秒），连中两帧才自动启动，防误触
 AUTO_COOLDOWN_SEC = 25.0     # 追踪结束后冷却时间（秒），避免同一局反复触发
 REVEAL_TIMEOUT_SEC = 25.0    # 亮牌阶段超过此时间未见箱子落下则超时结束
 DROP_TIMEOUT_SEC = 4.0       # 箱子落下阶段超时回退亮牌
@@ -116,10 +117,10 @@ def _ii_mean(ii: list[float], w: int, h: int, cx: float, cy: float, rx: int, ry:
 
 
 def frame_motion(a: bytes | memoryview, b: bytes | memoryview, w: int, h: int) -> float:
-    """竞技场中央 ROI 的快速稀疏帧差（用于判断镜头稳定、箱子落下）。"""
-    x0 = max(0, int(w * 0.5 - h * 0.53))
-    x1 = min(w, int(w * 0.5 + h * 0.53))
-    y0, y1 = int(h * 0.16), int(h * 0.70)
+    """竞技场中央 ROI 的快速稀疏帧差（过滤纯白浮层文字与亮绿血条，用于判断镜头稳定、箱子落下）。"""
+    x0 = max(0, int(w * 0.5 - h * 0.62))
+    x1 = min(w, int(w * 0.5 + h * 0.62))
+    y0, y1 = int(h * 0.12), int(h * 0.74)
     s = 0
     cnt = 0
     step = max(4, int(round(h / 40.0)))
@@ -127,7 +128,13 @@ def frame_motion(a: bytes | memoryview, b: bytes | memoryview, w: int, h: int) -
         row = y * w * 3
         for x in range(x0, x1, step):
             p = row + x * 3
-            s += abs(a[p] - b[p]) + abs(a[p + 1] - b[p + 1]) + abs(a[p + 2] - b[p + 2])
+            r1, g1, b1 = a[p], a[p + 1], a[p + 2]
+            r2, g2, b2 = b[p], b[p + 1], b[p + 2]
+            if (r1 > 205 and g1 > 205 and b1 > 200) or (r2 > 205 and g2 > 205 and b2 > 200):
+                continue
+            if (g1 > r1 + 30 and g1 > 110) or (g2 > r2 + 30 and g2 > 110):
+                continue
+            s += abs(r1 - r2) + abs(g1 - g2) + abs(b1 - b2)
             cnt += 1
     return s / max(1, cnt * 3)
 
@@ -172,129 +179,311 @@ def _patch_sad(fr1: bytes | memoryview, fr2: bytes | memoryview, w: int, h: int,
     return s / max(1, cnt)
 
 
-# ---------------------------------------------------------------- 亮牌画面被动检测
+# ---------------------------------------------------------------- 亮牌画面被动检测与地面网格拟合
 
-def detect_reveal_screen(fr: bytes | memoryview, w: int, h: int) -> tuple[bool, dict]:
-    """检测当前帧是否为「神秘洗牌」6 秒亮牌画面（暗色地板 + 4×6 亮垫/黑缝透视网格）。
+def _box_params_from_h(h_box: list[float] | tuple[float, ...]) -> tuple[float, float, float, float, float]:
+    """从箱顶单应性矩阵反算 (cx, y0, y3, dx0, dx3)，用于约束地面亮牌网格的透视配准范围。"""
+    x00, y00 = apply_homography(h_box, 0.0, 0.0)
+    x50, y50 = apply_homography(h_box, 5.0, 0.0)
+    x03, y03 = apply_homography(h_box, 0.0, 3.0)
+    x53, y53 = apply_homography(h_box, 5.0, 3.0)
+    cx = 0.25 * (x00 + x50 + x03 + x53)
+    return cx, 0.5 * (y00 + y50), 0.5 * (y03 + y53), (x50 - x00) / 5.0, (x53 - x03) / 5.0
 
-    全部横向坐标以画面高度 h 相对中心 w*0.5 计算，兼容 16:9 / 16:10 / 21:9。
-    返回 (is_reveal, diag_dict)。
+
+def fit_reveal_grid(fr: bytes | memoryview, w: int, h: int,
+                    init_box_params: tuple[float, float, float, float, float] | None = None
+                    ) -> tuple[list[float] | None, dict]:
+    """拟合地面亮牌 4×6 透视网格（z=0 平面），兼容标准实机镜头与拉远镜头、高画质雾效亮度差异。
+
+    当传入 init_box_params（来自箱顶拟合）时，在箱顶正下方有界区间内精修，保证与箱阵严格一一对应。
+    返回 (homography_or_None, diag_dict)。
     """
-    x_lo = max(0, int(w * 0.5 - h * 0.50))
-    x_hi = min(w, int(w * 0.5 + h * 0.50))
+    x_lo = max(0, int(w * 0.5 - h * 0.62))
+    x_hi = min(w, int(w * 0.5 + h * 0.62))
     lums = []
     step = max(4, int(round(h / 30.0)))
-    for y in range(int(h * 0.20), int(h * 0.72), step):
+    for y in range(int(h * 0.14), int(h * 0.78), step):
         row = y * w * 3
         for x in range(x_lo, x_hi, step):
             p = row + x * 3
             lums.append(fr[p] + fr[p + 1] + fr[p + 2])
     if not lums:
-        return False, {"med_lum": 999, "score": 0.0, "hits": 0, "dark": 0}
+        return None, {"med_lum": 999, "score": 0.0, "hits": 0, "dark": 0, "v_dark": 0}
     lums.sort()
     med_lum = lums[len(lums) // 2]
-    if med_lum > 75:
-        return False, {"med_lum": med_lum, "score": 0.0, "hits": 0, "dark": 0}
+    if init_box_params is None and med_lum > 155:
+        return None, {"med_lum": med_lum, "score": 0.0, "hits": 0, "dark": 0, "v_dark": 0}
 
-    rx0 = max(0, int(w * 0.5 - h * 0.60))
-    rx1 = min(w, int(w * 0.5 + h * 0.60))
+    rx0 = max(0, int(w * 0.5 - h * 0.74))
+    rx1 = min(w, int(w * 0.5 + h * 0.74))
+    ry0 = int(h * 0.08)
+    ry1 = int(h * 0.84)
     sc = [0.0] * (w * h)
-    for y in range(int(h * 0.18), int(h * 0.74)):
+    # 相对地板中位亮度的自适应门限：高画质雾效/伽马偏亮时仍能突出 24 块地面亮垫
+    thr = max(135, med_lum + 68)
+    for y in range(ry0, ry1):
         row = y * w
         for x in range(rx0, rx1):
             p = (row + x) * 3
             r, g, b = fr[p], fr[p + 1], fr[p + 2]
             lum = r + g + b
-            if lum > 150 and (g - r) < 18:
-                sc[row + x] = min(250.0, lum * 0.45)
+            if lum > thr and (g - r) < 18:
+                # 排除高光纯白横幅/字幕文字
+                if r > 215 and g > 215 and b > 210 and max(r, g, b) - min(r, g, b) < 18:
+                    continue
+                sc[row + x] = min(250.0, (lum - med_lum) * 0.55)
     ii = _integral_image(sc, w, h)
     pr = max(3, int(round(h * 5.0 / 240.0)))
     nr = max(2, int(round(h * 3.0 / 240.0)))
 
-    best_score, best_hits, best_dark = -1e9, 0, 0
-    cx0 = w * 0.50
-    for y0_f in (0.24, 0.26, 0.28):
-        for y3_f in (0.64, 0.67, 0.70):
-            for dx0_h in (0.131, 0.139, 0.149):
-                for ratio in (1.34, 1.40):
-                    dx0, dx3 = dx0_h * h, dx0_h * ratio * h
-                    hm = solve_homography(
-                        _CORNERS_UV,
-                        ((cx0 - 2.5 * dx0, y0_f * h), (cx0 + 2.5 * dx0, y0_f * h),
-                         (cx0 - 2.5 * dx3, y3_f * h), (cx0 + 2.5 * dx3, y3_f * h)),
-                    )
-                    pos_hits = 0
-                    neg_dark = 0
-                    ps = ns = 0.0
-                    for r in range(ROWS):
-                        for c in range(COLS):
-                            x, y = apply_homography(hm, float(c), float(r))
-                            v = _ii_mean(ii, w, h, x, y, pr, pr)
-                            ps += v
-                            if v > 22.0:
-                                pos_hits += 1
-                        for c in range(COLS - 1):
-                            x, y = apply_homography(hm, c + 0.5, float(r))
-                            v = _ii_mean(ii, w, h, x, y, nr, nr)
-                            ns += v
-                            if v < 8.0:
-                                neg_dark += 1
-                    for r in range(ROWS - 1):
-                        for c in range(COLS):
-                            x, y = apply_homography(hm, float(c), r + 0.5)
-                            v = _ii_mean(ii, w, h, x, y, nr, nr)
-                            ns += v
-                            if v < 8.0:
-                                neg_dark += 1
-                    score = ps / CELLS - 1.2 * (ns / 38.0)
-                    if score > best_score:
-                        best_score, best_hits, best_dark = score, pos_hits, neg_dark
+    def eval_cand(cx: float, y0: float, y3: float, dx0: float, dx3: float) -> tuple[float, int, int, int]:
+        if dx0 <= 0 or dx3 < dx0 * 1.18 or dx3 > dx0 * 1.65 or y3 - y0 < h * 0.28:
+            return -1e9, 0, 0, 0
+        if (cx - 2.5 * dx3) < rx0 + 2 or (cx + 2.5 * dx3) > rx1 - 2 or y0 < ry0 + 2 or y3 > ry1 - 2:
+            return -1e9, 0, 0, 0
+        if init_box_params is not None:
+            bcx, by0, by3, bdx0, bdx3 = init_box_params
+            # 地面亮垫位于箱顶（+Z）正下方：纵坐标偏低，且因透视距镜头更远、横向间距略窄
+            if abs(cx - bcx) > h * 0.08:
+                return -1e9, 0, 0, 0
+            if not (by0 + h * 0.015 <= y0 <= by0 + h * 0.12):
+                return -1e9, 0, 0, 0
+            if not (by3 + h * 0.010 <= y3 <= by3 + h * 0.10):
+                return -1e9, 0, 0, 0
+            if not (bdx0 * 0.80 <= dx0 <= bdx0 * 1.03):
+                return -1e9, 0, 0, 0
+            if not (bdx3 * 0.78 <= dx3 <= bdx3 * 1.03):
+                return -1e9, 0, 0, 0
+        hm = solve_homography(
+            _CORNERS_UV,
+            ((cx - 2.5 * dx0, y0), (cx + 2.5 * dx0, y0),
+             (cx - 2.5 * dx3, y3), (cx + 2.5 * dx3, y3)),
+        )
+        pos_hits = h_dark = v_dark = 0
+        ps = ns = miss_pen = 0.0
+        for r in range(ROWS):
+            for c in range(COLS):
+                x, y = apply_homography(hm, float(c), float(r))
+                v = _ii_mean(ii, w, h, x, y, pr, pr)
+                ps += v
+                if v > 20.0:
+                    pos_hits += 1
+                elif v < 12.0:
+                    miss_pen += (12.0 - v)
+            for c in range(COLS - 1):
+                x, y = apply_homography(hm, c + 0.5, float(r))
+                v = _ii_mean(ii, w, h, x, y, nr, nr)
+                ns += v
+                if v < 8.0:
+                    h_dark += 1
+        for r in range(ROWS - 1):
+            for c in range(COLS):
+                x, y = apply_homography(hm, float(c), r + 0.5)
+                v = _ii_mean(ii, w, h, x, y, nr, nr)
+                ns += v
+                if v < 8.0:
+                    v_dark += 1
+        score = ps / CELLS - 1.2 * (ns / 38.0) - miss_pen / CELLS * 0.8
+        return score, pos_hits, h_dark + v_dark, v_dark
 
-    ok = best_score > 30.0 and best_hits >= 19 and best_dark >= 32
-    return ok, {"med_lum": med_lum, "score": round(best_score, 1), "hits": best_hits, "dark": best_dark}
+    best_sc, best_hits, best_dark, best_vd = -1e9, 0, 0, 0
+    best_p: tuple[float, float, float, float, float] | None = None
+    if init_box_params is not None:
+        bcx, by0, by3, bdx0, bdx3 = init_box_params
+        for dy0 in (0.04, 0.065, 0.09):
+            for dy3 in (0.03, 0.05, 0.075):
+                for sdx in (0.90, 0.96):
+                    cand = (bcx, by0 + dy0 * h, by3 + dy3 * h, bdx0 * sdx, bdx3 * sdx)
+                    sc_v, hits_v, dark_v, vd_v = eval_cand(*cand)
+                    if sc_v > best_sc:
+                        best_sc, best_hits, best_dark, best_vd, best_p = sc_v, hits_v, dark_v, vd_v, cand
+    else:
+        cx0 = w * 0.50
+        for y0_f in (0.16, 0.195, 0.23, 0.265):
+            for y3_f in (0.55, 0.595, 0.64, 0.69):
+                if not (0.32 <= y3_f - y0_f <= 0.52):
+                    continue
+                for dx0_h in (0.130, 0.143, 0.158, 0.175):
+                    for ratio in (1.35, 1.43):
+                        cand = (cx0, y0_f * h, y3_f * h, dx0_h * h, dx0_h * ratio * h)
+                        sc_v, hits_v, dark_v, vd_v = eval_cand(*cand)
+                        if sc_v > best_sc:
+                            best_sc, best_hits, best_dark, best_vd, best_p = sc_v, hits_v, dark_v, vd_v, cand
+
+    if best_p is None:
+        return None, {"med_lum": med_lum, "score": 0.0, "hits": 0, "dark": 0, "v_dark": 0}
+
+    # 非洗牌普通战斗/菜单画面粗搜得分很低，直接跳过精修以降低空闲 CPU 占用
+    p = list(best_p)
+    if init_box_params is not None or best_sc >= 12.0:
+        scale_step = h / 240.0
+        steps = (3.0 * scale_step, 1.2 * scale_step, 0.4 * scale_step) if init_box_params else (4.0 * scale_step, 1.5 * scale_step)
+        for step_sz in steps:
+            for _ in range(3):
+                improved = False
+                for k in range(5):
+                    s = step_sz * (0.35 if k >= 3 else 1.0)
+                    for d in (-s, s):
+                        p2 = list(p)
+                        p2[k] += d
+                        sc_v, hits_v, dark_v, vd_v = eval_cand(*p2)
+                        if sc_v > best_sc + 0.05:
+                            best_sc, best_hits, best_dark, best_vd, p, improved = sc_v, hits_v, dark_v, vd_v, p2, True
+                if not improved:
+                    break
+
+    cx, y0, y3, dx0, dx3 = p
+    hm = solve_homography(
+        _CORNERS_UV,
+        ((cx - 2.5 * dx0, y0), (cx + 2.5 * dx0, y0),
+         (cx - 2.5 * dx3, y3), (cx + 2.5 * dx3, y3)),
+    )
+    return hm, {"med_lum": med_lum, "score": round(best_sc, 1), "hits": best_hits,
+                "dark": best_dark, "v_dark": best_vd, "params": tuple(p)}
+
+
+def _check_box_wall(fr: bytes | memoryview, w: int, h: int, hm: list[float] | tuple[float, ...]
+                    ) -> tuple[bool, float, float, int]:
+    """比较每格正下方 (c, r+0.42) 与横向地板暗缝 (c+0.5, r) 的原始亮度与暖度差。
+
+    平铺亮牌垫正下方是空地板（与横向暗缝亮度一致，dl ≈ 0、dw ≈ 0）；
+    立体木箱正下方是箱体前壁（明显比地板更亮更暖，dl >= 25、hits >= 11）。
+    同一帧内相对比较，对亮度、伽马和 4K 高对比度完全不变。
+    """
+    rad = max(2, int(round(h * 2.0 / 240.0)))
+
+    def patch_lw(cx: float, cy: float) -> tuple[float, float]:
+        ix, iy = int(round(cx)), int(round(cy))
+        sl = sw = cnt = 0.0
+        for yy in range(max(0, iy - rad), min(h, iy + rad + 1)):
+            row = yy * w
+            for xx in range(max(0, ix - rad), min(w, ix + rad + 1)):
+                p = (row + xx) * 3
+                r, g, b = fr[p], fr[p + 1], fr[p + 2]
+                sl += r + g + b
+                sw += max(0, r - b)
+                cnt += 1.0
+        return sl / max(1.0, cnt), sw / max(1.0, cnt)
+
+    hl: list[float] = []
+    hw: list[float] = []
+    for r in range(ROWS):
+        for c in range(COLS - 1):
+            x, y = apply_homography(hm, c + 0.5, float(r))
+            l_v, w_v = patch_lw(x, y)
+            hl.append(l_v)
+            hw.append(w_v)
+    hl.sort()
+    hw.sort()
+    fl_l = hl[len(hl) // 2] if hl else 0.0
+    fl_w = hw[len(hw) // 2] if hw else 0.0
+
+    dls: list[float] = []
+    dws: list[float] = []
+    hits = 0
+    for r in range(ROWS):
+        for c in range(COLS):
+            x, y = apply_homography(hm, float(c), r + 0.42)
+            if 0 <= x < w and 0 <= y < h:
+                l_v, w_v = patch_lw(x, y)
+                dl = l_v - fl_l
+                dw = w_v - fl_w
+                dls.append(dl)
+                dws.append(dw)
+                if dl > 35.0 or dw > 14.0:
+                    hits += 1
+    dls.sort()
+    dws.sort()
+    med_dl = dls[len(dls) // 2] if dls else 0.0
+    med_dw = dws[len(dws) // 2] if dws else 0.0
+    is_boxes = (med_dl >= 16.0 and hits >= 9) or (med_dw >= 2.2 and med_dl >= 12.0)
+    return is_boxes, round(med_dl, 1), round(med_dw, 1), hits
+
+
+def detect_reveal_screen(fr: bytes | memoryview, w: int, h: int) -> tuple[bool, dict]:
+    """检测当前帧是否为「神秘洗牌」6 秒亮牌画面（暗色地板 + 4×6 地面亮垫 + 无 3D 箱体前壁）。
+
+    全部横向坐标以画面高度 h 相对中心 w*0.5 计算，兼容 16:9 / 16:10 / 21:9 及不同镜头高度；
+    结合纵向暗缝 v_dark 与同帧相对 3D 箱壁特征 _check_box_wall，即使在高对比度 4K 下也绝不把立体木箱误判为亮牌。
+    返回 (is_reveal, diag_dict)。
+    """
+    hm, diag = fit_reveal_grid(fr, w, h)
+    if (hm is None or diag["score"] <= 30.0 or diag["hits"] < 18
+            or diag["dark"] < 22 or diag["v_dark"] < 10):
+        diag["wall_dl"] = 0.0
+        diag["wall_hits"] = 0
+        return False, diag
+    is_boxes, med_dl, med_dw, wh = _check_box_wall(fr, w, h, hm)
+    diag["wall_dl"] = med_dl
+    diag["wall_dw"] = med_dw
+    diag["wall_hits"] = wh
+    return (not is_boxes), diag
 
 
 # ---------------------------------------------------------------- 自动 4×6 箱阵透视拟合
 
 def auto_fit_box_grid(fr: bytes | memoryview, w: int, h: int) -> tuple[list[float], dict]:
-    """在落定箱子画面上自动拟合 4×6 透视单应性矩阵（积分图粗搜 + 坐标下降精修）。"""
-    x_lo = max(0, int(w * 0.5 - h * 0.64))
-    x_hi = min(w, int(w * 0.5 + h * 0.64))
-    y_lo, y_hi = int(h * 0.14), int(h * 0.76)
+    """在落定箱子画面上自动拟合 4×6 透视单应性矩阵（自适应地板亮度 + 积分图粗搜 + 坐标下降精修）。"""
+    x_lo = max(0, int(w * 0.5 - h * 0.74))
+    x_hi = min(w, int(w * 0.5 + h * 0.74))
+    # 标准实机镜头下第 0 行箱顶位于 ~0.12*H，y_lo 须足够低以免裁掉第 0 行导致整体下移一行
+    y_lo, y_hi = int(h * 0.05), int(h * 0.84)
+    lums = []
+    step_l = max(4, int(round(h / 30.0)))
+    lx0 = max(0, int(w * 0.5 - h * 0.62))
+    lx1 = min(w, int(w * 0.5 + h * 0.62))
+    for y in range(int(h * 0.14), int(h * 0.78), step_l):
+        row = y * w * 3
+        for x in range(lx0, lx1, step_l):
+            p = row + x * 3
+            lums.append(fr[p] + fr[p + 1] + fr[p + 2])
+    lums.sort()
+    med_lum = lums[len(lums) // 2] if lums else 40
+    # 相对地板中位亮度的自适应门限：高画质 4K 雾效/高亮度下暗缝仍清晰可辨
+    thr = max(130, med_lum + 55)
+    lum_bias = max(0.0, med_lum - 60) * 0.25
+
     sc = [0.0] * (w * h)
     for y in range(y_lo, y_hi):
         row = y * w
         for x in range(x_lo, x_hi):
             p = (row + x) * 3
             r, g, b = fr[p], fr[p + 1], fr[p + 2]
-            if (r + g + b) > 130 and (g - r) < 18 and r >= b + 10:
-                sc[row + x] = min(250.0, (r + g) * 0.5 - 0.3 * b)
+            if (r + g + b) > thr and (g - r) < 18 and r >= b + 10:
+                sc[row + x] = min(250.0, max(0.0, (r + g) * 0.5 - 0.3 * b - lum_bias))
     ii = _integral_image(sc, w, h)
     prx = max(3, int(round(h * 5.0 / 240.0)))
     pry = max(4, int(round(h * 6.0 / 240.0)))
     nr = max(2, int(round(h * 3.0 / 240.0)))
 
     def eval_p(cx: float, y0: float, y3: float, dx0: float, dx3: float, detail: bool = False):
+        if dx0 <= 0 or dx3 < dx0 * 1.18 or dx3 > dx0 * 1.68 or y3 - y0 < h * 0.28:
+            return (-1e9, 0, 0, 0.0, 0) if detail else -1e9
         hm = solve_homography(
             _CORNERS_UV,
             ((cx - 2.5 * dx0, y0), (cx + 2.5 * dx0, y0),
              (cx - 2.5 * dx3, y3), (cx + 2.5 * dx3, y3)),
         )
-        ps = ns = 0.0
+        ps = ns = miss_pen = 0.0
         pos_hits = 0
         neg_dark = 0
-        min_p = 1e9
+        cell_vals: list[float] = []
+        row_hits = [0, 0, 0, 0]
         for r in range(ROWS):
             for c in range(COLS):
                 x, y = apply_homography(hm, float(c), float(r))
                 if not (x_lo < x < x_hi and y_lo < y < y_hi):
-                    return (-1e9, 0, 0, 0.0) if detail else -1e9
+                    return (-1e9, 0, 0, 0.0, 0) if detail else -1e9
                 v = _ii_mean(ii, w, h, x, y, prx, pry)
                 ps += v
-                if v > 35.0:
+                cell_vals.append(v)
+                if v > 32.0:
                     pos_hits += 1
-                if v < min_p:
-                    min_p = v
+                if v > 16.0:
+                    row_hits[r] += 1
+                else:
+                    miss_pen += (16.0 - v)
             for c in range(COLS - 1):
                 x, y = apply_homography(hm, c + 0.5, float(r))
                 v = _ii_mean(ii, w, h, x, y, nr, nr)
@@ -308,18 +497,22 @@ def auto_fit_box_grid(fr: bytes | memoryview, w: int, h: int) -> tuple[list[floa
                 ns += v
                 if v < 12.0:
                     neg_dark += 1
-        val = ps / CELLS - 0.85 * (ns / 38.0)
-        return (val, pos_hits, neg_dark, min_p) if detail else val
+        val = ps / CELLS - 0.85 * (ns / 38.0) - miss_pen / CELLS * 1.2
+        if detail:
+            cell_vals.sort()
+            # 用第 3 小格（容忍最多 2 个箱子被英雄模型遮挡）+ 每行最少可见箱数，防错位一行
+            return val, pos_hits, neg_dark, cell_vals[2], min(row_hits)
+        return val
 
     best_val = -1e9
-    best_p = [w * 0.50, 0.21 * h, 0.60 * h, 0.139 * h, 0.139 * 1.38 * h]
+    best_p = [w * 0.50, 0.16 * h, 0.56 * h, 0.150 * h, 0.150 * 1.40 * h]
     cx0 = w * 0.50
-    for y0_f in (0.19, 0.21, 0.23, 0.25):
-        for y3_f in (0.56, 0.60, 0.64, 0.69):
-            if y3_f - y0_f < 0.30:
+    for y0_f in (0.10, 0.13, 0.17, 0.21, 0.25):
+        for y3_f in (0.50, 0.55, 0.60, 0.65, 0.71):
+            if not (0.30 <= y3_f - y0_f <= 0.56):
                 continue
-            for dx0_h in (0.128, 0.139, 0.153, 0.169):
-                for ratio in (1.30, 1.38, 1.46):
+            for dx0_h in (0.128, 0.142, 0.156, 0.172):
+                for ratio in (1.32, 1.41, 1.50):
                     cand = [cx0, y0_f * h, y3_f * h, dx0_h * h, dx0_h * ratio * h]
                     v = eval_p(*cand)
                     if v > best_val:
@@ -341,14 +534,15 @@ def auto_fit_box_grid(fr: bytes | memoryview, w: int, h: int) -> tuple[list[floa
                     if v > bval + 1e-4:
                         bval, p, improved = v, p2, True
 
-    val, hits, dark, min_p = eval_p(*p, detail=True)
+    val, hits, dark, p2_val, min_row_hits = eval_p(*p, detail=True)
     cx, y0, y3, dx0, dx3 = p
     hm = solve_homography(
         _CORNERS_UV,
         ((cx - 2.5 * dx0, y0), (cx + 2.5 * dx0, y0),
          (cx - 2.5 * dx3, y3), (cx + 2.5 * dx3, y3)),
     )
-    return hm, {"score": round(val, 1), "hits": hits, "dark": dark, "min_p": round(min_p, 1), "params": tuple(p)}
+    return hm, {"score": round(val, 1), "hits": hits, "dark": dark, "min_p": round(p2_val, 1),
+                "min_row_hits": min_row_hits, "med_lum": med_lum, "params": tuple(p)}
 
 
 # ---------------------------------------------------------------- 亮牌期 24 格分类器
@@ -399,16 +593,29 @@ def classify_reveal(h_box: list[float], rev_frames: list[bytes | memoryview], w:
     if not clean_frs:
         clean_frs = [ref]
 
-    ky = find_floor_offset(h_box, ref, w, h)
-    rdx = [apply_homography(h_box, 1.0, float(r))[0] - apply_homography(h_box, 0.0, float(r))[0] for r in range(ROWS)]
+    # 优先直接在亮牌末帧上拟合地面（z=0）单应性矩阵，消除标准实机镜头下箱顶与地面的 3D 横向透视视差
+    h_rev, rdiag = fit_reveal_grid(ref, w, h, init_box_params=_box_params_from_h(h_box))
+    use_h_rev = (h_rev is not None and rdiag["score"] > 25.0 and rdiag["hits"] >= 18)
+    if use_h_rev:
+        rdx = [apply_homography(h_rev, 1.0, float(r))[0] - apply_homography(h_rev, 0.0, float(r))[0]
+               for r in range(ROWS)]
+    else:
+        ky = find_floor_offset(h_box, ref, w, h)
+        rdx = [apply_homography(h_box, 1.0, float(r))[0] - apply_homography(h_box, 0.0, float(r))[0]
+               for r in range(ROWS)]
     hp_above = max(6, int(round(h * 10.0 / 240.0)))
 
     feats: list[tuple[float, float, float, float]] = []
     for i in range(CELLS):
         r_idx, c_idx = divmod(i, COLS)
-        sx, sy = apply_homography(h_box, float(c_idx), float(r_idx))
-        ix = int(round(sx))
-        iy = int(round(sy + ky * rdx[r_idx] * 0.85))
+        if use_h_rev:
+            sx, sy = apply_homography(h_rev, float(c_idx), float(r_idx))
+            ix = int(round(sx))
+            iy = int(round(sy - 0.04 * rdx[r_idx]))
+        else:
+            sx, sy = apply_homography(h_box, float(c_idx), float(r_idx))
+            ix = int(round(sx))
+            iy = int(round(sy + ky * rdx[r_idx] * 0.85))
         rad = max(5, int(round(rdx[r_idx] * 0.24)))
 
         # 逐格统计上方绿色血条像素数，优先取无英雄遮挡的帧
@@ -629,12 +836,20 @@ class ShuffleTracker:
 
         self._prev_fr: bytes | memoryview | None = None
         self._rev_buf: list[bytes | memoryview] = []
+        self._rev_locked = False
         self._still_rev = 0
         self._last_rev_t = -1e9
         self._drop_hot = 0
         self._drop_entered_t = 0.0
         self._drop_still_n = 0
         self._drop_still_t = 0.0
+        self._last_confirm_t = -1e9
+        self._last_ref_check_t = -1e9
+        self._frames_seen = 0
+        self._max_mot = 0.0
+        self._drop_entries = 0
+        self._confirm_tries = 0
+        self._last_reject = ""
 
         self._h_box: list[float] | None = None
         self._slots_xy: list[tuple[float, float]] = []
@@ -677,26 +892,43 @@ class ShuffleTracker:
 
         w, h = self.w, self.h
         mot = frame_motion(self._prev_fr, fr, w, h)
+        self._frames_seen += 1
+        if mot > self._max_mot:
+            self._max_mot = mot
 
         if self.state == "REVEAL":
             if ts - self.started_at > REVEAL_TIMEOUT_SEC:
-                self._fail("超时未检测到箱子落下，已自动取消", ts)
-            elif mot < 3.0:
+                diag_note = (f"（{self._frames_seen} 帧，最大帧差 {self._max_mot:.1f}，"
+                             f"入落箱 {self._drop_entries} 次，校验 {self._confirm_tries} 次"
+                             f"{'，最近拒绝：' + self._last_reject if self._last_reject else ''}）")
+                self._fail("超时未检测到箱子落下，已自动取消", ts, log_detail=diag_note)
+            elif mot < 6.8:
                 self._still_rev += 1
                 self._drop_hot = 0
-                if self._still_rev >= 2 and (ts - self._last_rev_t >= 0.30 or not self._rev_buf):
+                ref_diff = 0.0
+                if (self._still_rev >= 2 and self._rev_buf and mot < 3.8
+                        and (ts - self._last_ref_check_t) >= 0.35):
+                    self._last_ref_check_t = ts
+                    ref_diff = frame_motion(self._rev_buf[-1], fr, w, h)
+                    if ref_diff >= 9.5:
+                        # 即使中途掉帧/卡顿错过了箱子下落的动态瞬间，也能通过与亮牌帧的显著差异直接确认箱子落定
+                        self._try_confirm_boxes(fr, ts, from_drop=False)
+                if (self.state == "REVEAL" and not self._rev_locked and ref_diff < 9.5
+                        and self._still_rev >= 2 and (ts - self._last_rev_t >= 0.30 or not self._rev_buf)):
                     self._rev_buf.append(fr)
                     self._last_rev_t = ts
                     if len(self._rev_buf) > 14:
                         self._rev_buf.pop(0)
             else:
-                if mot > 8.0 and not self._rev_buf and self._still_rev >= 1:
+                if mot > 8.5 and not self._rev_buf and self._still_rev >= 1:
                     self._rev_buf.append(self._prev_fr)
                 self._still_rev = 0
-                if mot > 5.0 and len(self._rev_buf) >= 1:
+                if len(self._rev_buf) >= 1:
                     self._drop_hot += 1
-                    if self._drop_hot >= 2 or mot > 8.0:
+                    if self._drop_hot >= 2 or mot > 8.5:
                         self.state = "BOX_DROP"
+                        self._drop_entries += 1
+                        self._rev_locked = True
                         self._drop_entered_t = ts
                         self._drop_still_n = 0
                         self._drop_still_t = 0.0
@@ -705,18 +937,24 @@ class ShuffleTracker:
                     self._drop_hot = 0
 
         elif self.state == "BOX_DROP":
-            if ts - self._drop_entered_t > DROP_TIMEOUT_SEC:
+            elapsed_drop = ts - self._drop_entered_t
+            if elapsed_drop > DROP_TIMEOUT_SEC:
                 self.state = "REVEAL"
                 self._still_rev = 0
                 self._drop_still_n = 0
-            elif mot < 2.2:
-                if self._drop_still_n == 0:
-                    self._drop_still_t = ts
-                self._drop_still_n += 1
-                if self._drop_still_n >= 2 and (ts - self._drop_still_t) >= 0.12:
-                    self._try_confirm_boxes(fr, ts)
             else:
-                self._drop_still_n = 0
+                # 4K 高画质下英雄走动/草叶/技能粒子会让落定瞬间的全屏帧差略高于低画质录像
+                still_thr = 3.8 if elapsed_drop < 0.85 else 5.2
+                if mot < still_thr:
+                    if self._drop_still_n == 0:
+                        self._drop_still_t = ts
+                    self._drop_still_n += 1
+                    if (self._drop_still_n >= 2 and (ts - self._drop_still_t) >= 0.08
+                            and (ts - self._last_confirm_t) >= 0.08):
+                        self._last_confirm_t = ts
+                        self._try_confirm_boxes(fr, ts, from_drop=True)
+                else:
+                    self._drop_still_n = 0
 
         elif self.state == "SHUFFLE":
             self._step_shuffle(fr, ts)
@@ -724,18 +962,37 @@ class ShuffleTracker:
         self._prev_fr = fr
         return self.state
 
-    def _try_confirm_boxes(self, fr: bytes | memoryview, ts: float) -> None:
+    def _try_confirm_boxes(self, fr: bytes | memoryview, ts: float, from_drop: bool = True) -> None:
         w, h = self.w, self.h
+        self._confirm_tries += 1
+        if detect_reveal_screen(fr, w, h)[0]:
+            # 确认仍是平铺亮牌画面（例如进场移镜前就手动启动，或亮牌期放技能触发了帧差）：
+            # 若旧缓冲不是亮牌画面则重建，否则继续追加，不污染已采亮牌帧
+            if not self._rev_buf or frame_motion(self._rev_buf[-1], fr, w, h) > 9.0:
+                self._rev_buf = [fr]
+            else:
+                self._rev_buf.append(fr)
+                if len(self._rev_buf) > 14:
+                    self._rev_buf.pop(0)
+            self.state = "REVEAL"
+            self._rev_locked = False
+            self._last_rev_t = ts
+            self._drop_still_n = 0
+            self._still_rev = 2
+            self._last_reject = "still_reveal"
+            return
         hm, diag = auto_fit_box_grid(fr, w, h)
         slots_cand = [apply_homography(hm, float(c), float(r)) for r in range(ROWS) for c in range(COLS)]
         rf = self._rev_buf[-1]
         changed = sum(1 for sx, sy in slots_cand if _patch_sad(fr, rf, w, h, sx, sy, self._rad_sad) > 35.0)
-        if (diag["score"] < 30.0 or diag["hits"] < 16 or diag["dark"] < 28
-                or diag["min_p"] < 16.0 or changed < 16):
-            # 亮牌期误触（横幅弹出或英雄技能闪动），回到亮牌继续采集
-            self.state = "REVEAL"
+        if (diag["score"] < 30.0 or diag["hits"] < 16 or diag["dark"] < 20
+                or diag["min_p"] < 14.0 or diag.get("min_row_hits", COLS) < 3 or changed < 16):
+            self._last_reject = (f"sc={diag['score']} h={diag['hits']} dk={diag['dark']} "
+                                 f"minp={diag['min_p']} row={diag.get('min_row_hits')} chg={changed}")
+            # 箱子可能仍在弹跳或刚落地一帧：保持 BOX_DROP 继续重试，不提前切回 REVEAL 污染亮牌缓冲
             self._drop_still_n = 0
-            self._still_rev = 2
+            if not from_drop:
+                self._still_rev = 0
             return
 
         self._h_box = hm
@@ -767,7 +1024,8 @@ class ShuffleTracker:
         self._still_n = 0
         self._last_round_t = ts
         self.state = "SHUFFLE"
-        self.log(f"神秘洗牌：箱子已落定（拟合分 {diag['score']}，亮牌 {len(self._rev_buf)} 帧），开始追踪 7 轮洗牌")
+        self.log(f"神秘洗牌：箱子已落定（拟合分 {diag['score']}，命中 {diag['hits']}/24，暗缝 {diag['dark']}，"
+                 f"亮牌 {len(self._rev_buf)} 帧），开始追踪 7 轮洗牌")
 
     def _step_shuffle(self, fr: bytes | memoryview, ts: float) -> None:
         w, h = self.w, self.h
@@ -883,11 +1141,11 @@ class ShuffleTracker:
             self.done_at = ts
             self.log("神秘洗牌：7/7 轮洗牌追踪完成，已生成 4×6 棋盘")
 
-    def _fail(self, reason: str, ts: float) -> None:
+    def _fail(self, reason: str, ts: float, log_detail: str = "") -> None:
         self.state = "FAILED"
         self.error = reason
         self.done_at = ts
-        self.log(f"神秘洗牌：{reason}")
+        self.log(f"神秘洗牌：{reason}{log_detail}")
 
     def status_text(self) -> str:
         if self.state == "REVEAL":
@@ -1128,7 +1386,7 @@ class ShuffleWatcher:
         ok, diag = detect_reveal_screen(fr, w, h)
         if not ok:
             self._auto_first = None
-            return AUTO_POLL_INTERVAL
+            return AUTO_POLL_DARK_INTERVAL if diag.get("med_lum", 999) <= 155 else AUTO_POLL_INTERVAL
         if self._auto_first is None or self._auto_first[:2] != (w, h) or (now - self._auto_first[3]) > 2.0:
             self._auto_first = (w, h, fr, now)
             return AUTO_CONFIRM_DELAY
@@ -1145,7 +1403,8 @@ class ShuffleWatcher:
                 self._last_auto = True
                 self._miss_rect_since = None
                 self._sync_locked(tr, now)
-        self.log(f"神秘洗牌：自动检测到亮牌画面（得分 {diag['score']}，命中 {diag['hits']}/24），开始追踪")
+        self.log(f"神秘洗牌：自动检测到亮牌画面（得分 {diag['score']}，命中 {diag['hits']}/24，"
+                 f"暗缝 {diag['dark']}，纵暗 {diag.get('v_dark', 0)}，箱壁差 {diag.get('wall_dl', 0.0)}），开始追踪")
         return 1.0 / ACTIVE_FPS
 
     def _sync_from_tracker(self, tr: ShuffleTracker, now: float) -> None:
